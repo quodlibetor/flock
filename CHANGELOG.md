@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.0.6](https://github.com/quodlibetor/flock/compare/v0.0.5...v0.0.6) - 2026-12-10
+
+### 🚀 Features
+
+- --cpus confines a weighted holder to the CPUs of its slots by [@quodlibetor](https://github.com/quodlibetor) in [48b55ef](https://github.com/quodlibetor/flock/commit/48b55ef65c8f482ba3332fbff0b995ae7c6ebdef)
+
 ## [0.0.5](https://github.com/quodlibetor/flock/compare/v0.0.4...v0.0.5) - 2026-11-13
 
 ### 🐛 Bug Fixes
@@ -7,7 +13,7 @@
 - **(ci)** find coverage binaries in Rust 1.100's new build-dir layout by [@quodlibetor](https://github.com/quodlibetor) in [bc7aa4b](https://github.com/quodlibetor/flock/commit/bc7aa4b5ec6e6684bfdc6f4f3a22ca13838eefd2)
 - **(mise)** install cargo-dist without the exe option the github backend rejects by [@quodlibetor](https://github.com/quodlibetor) in [52c2668](https://github.com/quodlibetor/flock/commit/52c2668578b8294d19af81847a7beaf2f47f129e)
 - **(pool)** a short allocator re-sweeps the whole pool instead of parking on one slot by [@quodlibetor](https://github.com/quodlibetor) in [47ece08](https://github.com/quodlibetor/flock/commit/47ece085592316436850a4ed9798052c28839ceb)
-- **(release)** Upgrade dist to 0.34.0 to move off retired macos-14 runner by Brandon W Maister in [fe4cffa](https://github.com/quodlibetor/flock/commit/fe4cffa020d273b97931c1a55478aa65cbdd0145)
+- **(release)** Upgrade dist to 0.34.0 to move off retired macos-14 runner by [@quodlibetor](https://github.com/quodlibetor) in [fe4cffa](https://github.com/quodlibetor/flock/commit/fe4cffa020d273b97931c1a55478aa65cbdd0145)
 
 ### 📚 Documentation
 
