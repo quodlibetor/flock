@@ -150,6 +150,8 @@ pub struct Held {
     // read, by design — the value's lifetime *is* the effect.
     #[allow(dead_code)]
     guards: Vec<File>,
+    /// The slot indices held: empty for a full-pool writer, which holds none.
+    pub slots: Vec<usize>,
 }
 
 /// Derive `<lockfile><suffix>` (a sibling path next to the lockfile).
@@ -196,6 +198,7 @@ pub fn acquire(
         }
         return Ok(Some(Held {
             guards: vec![intent, main_file],
+            slots: Vec::new(),
         }));
     }
 
@@ -240,7 +243,10 @@ pub fn acquire(
             guards.push(f);
         }
     }
-    Ok(Some(Held { guards }))
+    Ok(Some(Held {
+        guards,
+        slots: indices,
+    }))
 }
 
 /// Releases the borrowed-fd locks (`main`, plus any slots) on drop — unless

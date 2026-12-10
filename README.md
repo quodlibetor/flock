@@ -213,6 +213,31 @@ is there for a verified reason:
 | Weighted reader (`K < N`) | `--lock-fd` + `--slot-fds` (caller pre-opens `N` slot fds) | `K` tokens need `K` descriptors that outlive `flock`; a helper can't install fds into its parent, so the caller opens them. |
 
 
+#### A token is a CPU: `--cpus` (Linux)
+
+Tokens on their own only *count* a holder's weight: nothing stops a holder
+from running more threads than it took tokens for. A test runner that sizes
+itself to the machine (a worker per CPU) then spills onto every other
+holder's share, and the pool happily admits several of them side by side.
+
+With `--cpus` (and `--pool` set to the machine's CPU count), slot `i` is the
+machine's `i`-th online CPU, and a reader is confined to the CPUs of the
+slots it holds. Holders run on disjoint CPUs, and a runner that sizes itself
+from the CPUs it may use (Rust's `available_parallelism`, Node's
+`os.availableParallelism`, `nproc`) sizes itself to its tokens.
+
+```bash
+flock --cpus --tokens 8 --pool "$(nproc --all)" /tmp/box.lock cargo nextest run
+```
+
+Wrap mode runs the command confined. Descriptor mode can't confine its
+caller, so it prints the CPUs on a second stdout line, as a cpulist
+`taskset -c` takes, after the held slot fds. The caller confines itself, for
+example with `os.sched_setaffinity` or `taskset -c`. A full-pool writer is
+not confined: it has the whole box. If confinement fails (a cpuset that
+excludes those CPUs), wrap mode runs the command unconfined and says so.
+The tokens are still held.
+
 ### Options
 
 | Flag | Description |
@@ -225,6 +250,7 @@ is there for a verified reason:
 | `--pool <N>` | Weighted-mode pool size. All callers sharing a lockfile must pass the same value. Requires `--tokens`. |
 | `--lock-fd <FD>` | Descriptor-mode weighted acquire: the caller's inherited fd on the lockfile itself. Requires `--tokens`. |
 | `--slot-fds <SPEC>` | Descriptor-mode weighted reader (`K < N`): the caller's inherited fds on the `N` slot files, in slot order — an inclusive range `FIRST-LAST` or a comma list. Requires `--lock-fd`. |
+| `--cpus` | Weighted mode, Linux: confine a reader to the CPUs of its slots (slot `i` is the `i`-th online CPU); descriptor mode prints them on a second stdout line instead. Requires `--tokens`. |
 | `-E`, `--conflict-exit-code <N>` | Exit code to use when `-n`/`-w` cannot acquire the lock (default `1`, matching util-linux). |
 | `-u`, `--unlock` | Descriptor mode only: release the lock held on `<fd>` (`flock -u <fd>`). |
 | `--label <TEXT>` | Record a human-readable label in the holder sidecar so a waiter can report who holds the lock (wrap mode). |

@@ -37,6 +37,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use clap::Parser;
 
+mod cpus;
 mod holder;
 mod pool;
 
@@ -99,6 +100,17 @@ struct Opts {
     /// writer (`--tokens == --pool`), which takes no slots.
     #[arg(long, value_name = "SPEC", requires = "lock_fd")]
     slot_fds: Option<String>,
+
+    /// Weighted mode, Linux only: a token is a CPU. Slot `i` is the machine's
+    /// `i`-th online CPU, and a reader (`--tokens` < `--pool`) is confined to
+    /// the CPUs of the slots it holds, so holders run on disjoint CPUs and a
+    /// runner that sizes itself to the CPUs it may use sizes itself to its
+    /// tokens. Wrap mode runs the command confined; descriptor mode prints the
+    /// CPUs (a cpulist, as `taskset -c` takes) on a second stdout line for the
+    /// caller to confine itself. A full-pool writer is not confined. Give it
+    /// with `--pool` equal to the machine's CPU count.
+    #[arg(long, requires = "tokens")]
+    cpus: bool,
 
     /// Exit code to use when `-n`/`-w` cannot acquire the lock.
     #[arg(
@@ -250,6 +262,9 @@ fn run_wrap_weighted(
     if tokens == 0 || tokens > pool {
         bail!("--tokens must be between 1 and --pool ({pool}); got {tokens}");
     }
+    if opts.cpus {
+        cpus::online()?; // refuse up front, before taking anything, where --cpus cannot work
+    }
 
     let started = Instant::now();
     let blocking = pool::Blocking::from_opts(opts.nonblock, opts.timeout);
@@ -276,6 +291,23 @@ fn run_wrap_weighted(
     // A reader (tokens < pool) holds the resource lock shared; a full-pool
     // writer holds it exclusive. Record that in the diagnostic sidecar.
     let _holder = holder::write(lockfile, opts.label.as_deref(), tokens < pool);
+
+    if opts.cpus && !held.slots.is_empty() {
+        // The child inherits this thread's affinity. A confinement that fails
+        // (a cpuset that excludes the slots' CPUs) leaves the run unconfined
+        // rather than refused: the tokens are still held and counted.
+        let confined = cpus::online().and_then(|online| {
+            let mine = cpus::for_slots(&held.slots, &online);
+            cpus::confine(&mine).map(|()| mine)
+        });
+        match confined {
+            Ok(mine) if opts.verbose => {
+                eprintln!("flock: running on CPUs {}", cpus::format_list(&mine))
+            }
+            Ok(_) => {}
+            Err(err) => eprintln!("flock: running unconfined: {err:#}"),
+        }
+    }
 
     let code = run_child(opts);
 
@@ -373,6 +405,9 @@ fn run_fd_mode(_opts: &Opts) -> Result<i32> {
 /// inherited fds carry the locks that must outlive us. Returns with those locks
 /// held; the caller releases by closing the fds or `flock -u <fd>` per fd.
 fn run_fd_weighted(opts: &Opts) -> Result<i32> {
+    if opts.cpus {
+        cpus::online()?; // refuse up front, before taking anything, where --cpus cannot work
+    }
     let (tokens, pool) = (
         opts.tokens.expect("run_fd_weighted requires --tokens"),
         opts.pool.expect("--tokens requires --pool"),
@@ -441,6 +476,12 @@ fn run_fd_weighted(opts: &Opts) -> Result<i32> {
     if !indices.is_empty() {
         let held_fds: Vec<String> = indices.iter().map(|&i| slot_fds[i].to_string()).collect();
         println!("{}", held_fds.join(" "));
+        // With `--cpus`, the CPUs those slots stand for, for the caller to
+        // confine itself to (it holds the tokens; we are about to exit).
+        if opts.cpus {
+            let online = cpus::online()?;
+            println!("{}", cpus::format_list(&cpus::for_slots(&indices, &online)));
+        }
     }
     if opts.verbose {
         eprintln!(
