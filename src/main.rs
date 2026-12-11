@@ -40,6 +40,8 @@ use clap::Parser;
 mod cpus;
 mod holder;
 mod pool;
+#[cfg(target_os = "linux")]
+mod status;
 
 /// Run a command while holding an OS-managed file lock, or lock an inherited
 /// file descriptor.
@@ -131,6 +133,44 @@ struct Opts {
     #[arg(short = 'u', long)]
     unlock: bool,
 
+    /// Report the token pool on <lockfile> instead of locking anything: who
+    /// holds its tokens, who is allocating, who waits, and whether a holder
+    /// has stalled while holding tokens. Takes no lock and opens none of the
+    /// pool's files, so it answers while the pool is wedged. Linux only.
+    /// Exits 3 when a holder is idle (see --idle-after), 0 otherwise.
+    #[arg(
+        long,
+        conflicts_with_all = [
+            "nonblock", "timeout", "shared", "exclusive", "tokens", "pool",
+            "lock_fd", "slot_fds", "cpus", "unlock", "label",
+        ]
+    )]
+    status: bool,
+
+    /// With --status: print JSON instead of text.
+    #[arg(long, requires = "status")]
+    json: bool,
+
+    /// With --status: a holder up at least this many seconds whose process
+    /// tree uses no CPU over the sample is flagged idle.
+    #[arg(
+        long,
+        value_name = "SECONDS",
+        default_value_t = 900.0,
+        requires = "status"
+    )]
+    idle_after: f64,
+
+    /// With --status: how long to watch holders' CPU use, in seconds. 0
+    /// skips the sample, and with it the idle check.
+    #[arg(
+        long,
+        value_name = "SECONDS",
+        default_value_t = 2.0,
+        requires = "status"
+    )]
+    sample: f64,
+
     /// Log lock waiting/acquisition to stderr.
     #[arg(short = 'v', long)]
     verbose: bool,
@@ -171,6 +211,12 @@ const EXIT_CANNOT_EXECUTE: i32 = 126;
 const EXIT_COMMAND_NOT_FOUND: i32 = 127;
 
 fn run(opts: Opts) -> Result<i32> {
+    if opts.status {
+        if !opts.command.is_empty() {
+            bail!("--status takes a lockfile and no command");
+        }
+        return run_status(&opts);
+    }
     // Disambiguation matches util-linux: a bare integer with no command is a
     // descriptor to lock; anything with a trailing command is wrap mode (so a
     // file literally named "9" is lockable as `flock 9 <command>`).
@@ -199,6 +245,25 @@ fn run(opts: Opts) -> Result<i32> {
         }
         run_wrap_mode(&opts)
     }
+}
+
+#[cfg(target_os = "linux")]
+fn run_status(opts: &Opts) -> Result<i32> {
+    let secs = |name: &str, value: f64| -> Result<Duration> {
+        Duration::try_from_secs_f64(value)
+            .map_err(|_| anyhow::anyhow!("--{name} must be a number of seconds, 0 or more"))
+    };
+    let status_opts = status::Options {
+        idle_after: secs("idle-after", opts.idle_after)?,
+        sample: secs("sample", opts.sample)?,
+        json: opts.json,
+    };
+    status::run(Path::new(&opts.target), &status_opts)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn run_status(_opts: &Opts) -> Result<i32> {
+    bail!("--status reads /proc and is only supported on Linux");
 }
 
 /// Wrap mode: hold a lock on `<lockfile>` for the child command's lifetime.

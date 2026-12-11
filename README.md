@@ -138,6 +138,15 @@ allocator mutex while it waits, so waiting readers are served one at a time: a
 reader that needs many tokens keeps a smaller one behind it waiting, even when
 the smaller one would fit.
 
+The same rule makes a stuck holder a stall for the whole pool. A holder that
+stops making progress while it holds tokens (waiting on something outside the
+pool that never arrives) keeps them indefinitely; the next reader that needs
+some of them holds the allocator while it waits, and every reader behind it
+waits too, however few tokens each wants. Nothing in the pool can time such a
+holder out, because nothing in the pool can tell a stalled holder from a slow
+one. Name it with [`flock --status`](#pool-status---status-linux), then fix or
+stop it at its source.
+
 On Windows the locks are `LockFileEx`-based like the rest of the tool; the
 concurrency proofs in the test suite are exercised on unix.
 
@@ -255,6 +264,10 @@ The tokens are still held.
 | `-u`, `--unlock` | Descriptor mode only: release the lock held on `<fd>` (`flock -u <fd>`). |
 | `--label <TEXT>` | Record a human-readable label in the holder sidecar so a waiter can report who holds the lock (wrap mode). |
 | `-v`, `--verbose` | Log lock waiting/acquisition to stderr. |
+| `--status` | Linux: report the token pool on `<lockfile>` instead of locking anything (see below). Takes no command. |
+| `--json` | With `--status`: print JSON instead of text. |
+| `--idle-after <SECONDS>` | With `--status`: a holder up at least this long whose process tree uses no CPU over the sample is flagged idle (default `900`). |
+| `--sample <SECONDS>` | With `--status`: how long to watch holders' CPU use (default `2`); `0` skips the sample and the idle check. |
 
 ### Exit codes
 
@@ -264,6 +277,7 @@ The tokens are still held.
   cannot acquire the lock.
 - `127` if the command cannot be found, `126` if it cannot be executed, `125`
   if `flock` itself fails.
+- `--status` exits `0`, or `3` when it flags a holder idle.
 
 ### Holder diagnostics
 
@@ -273,6 +287,52 @@ and lock mode (descriptor mode has no path to write it and skips it). A
 waiter run with `-v` reports "held by …" from it. The sidecar is purely
 diagnostic — it is never consulted for mutual exclusion, so a stale sidecar
 left by a `SIGKILL`ed holder is harmless and is overwritten by the next holder.
+
+### Pool status: `--status` (Linux)
+
+```sh
+flock --status /tmp/ci.lock
+```
+
+```text
+pool /tmp/ci.lock: 64 slots, 64 held, 0 free
+
+holding:
+  pid 1460518  44 tokens  up 6h04m  cpu 0.0% over 2.0s  IDLE: up over 15m00s and its process tree is using no CPU
+      cwd /home/me/src/app
+      cmd python3 tools/run_tests.py nextest
+
+allocating (one waiter at a time: everyone waiting on .alloc is behind it):
+  pid 1712312  has 20 of 44 tokens  (flock pid 2108276)
+      cwd /home/me/src/app-2
+      cmd python3 tools/run_tests.py nextest
+
+waiting:
+  pid 2258090  on .alloc  wants 15
+      under pid 990996: python3 tools/mutants.py
+```
+
+`--status` reads `/proc` and never opens the pool's files or takes a lock, so it
+answers while the pool is wedged. It reports:
+
+- **holding** — each process holding tokens, or the whole pool (a full-pool
+  writer, or a plain exclusive `flock` on the lockfile). The holder is the
+  process that owns the locked descriptors, found through
+  `/proc/<pid>/fdinfo`: in descriptor mode that is the caller (the `flock` that
+  took the locks has exited), and a caller and the processes sharing its
+  descriptors count once, as their highest member. Its age, its process tree's
+  CPU use over `--sample` seconds, its cwd and its command line.
+- **allocating** — the reader holding the allocator: the tokens it has and the
+  tokens it wants.
+- **waiting** — each process blocked on one of the pool's locks, with what it
+  wants and its parent.
+- the `<lockfile>.holder` sidecar, as a hint.
+
+A holder up at least `--idle-after` seconds (default 900) whose process tree
+used under 2% of one CPU over the sample is flagged `IDLE`, and `--status`
+exits `3`, so a script waiting on the pool can name the stall instead of
+waiting on it. The process's age stands in for how long it has held its
+tokens, which `/proc` does not record. `--json` prints the same report as JSON.
 
 ### Installation
 
