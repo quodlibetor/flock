@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.0.7](https://github.com/quodlibetor/flock/compare/v0.0.6...v0.0.7) - 2026-12-13
+
+### 🚀 Features
+
+- --status names a pool's holders and waiters, and flags a holder stalled while holding tokens by [@quodlibetor](https://github.com/quodlibetor) in [685e2a7](https://github.com/quodlibetor/flock/commit/685e2a7c4bb76e0e5a0f7d8d125a3e4aaba2ff7d)
+
 ## [0.0.6](https://github.com/quodlibetor/flock/compare/v0.0.5...v0.0.6) - 2026-12-10
 
 ### 🚀 Features
