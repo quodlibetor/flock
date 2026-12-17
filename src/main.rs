@@ -114,6 +114,14 @@ struct Opts {
     #[arg(long, requires = "tokens")]
     cpus: bool,
 
+    /// With `--cpus`: a reader takes whole physical cores, every slot whose CPU
+    /// shares a core with one it holds, so no other holder runs on a sibling
+    /// thread of its CPUs. `--tokens` is rounded up to whole cores. A CPU whose
+    /// topology cannot be read is a core of its own, so on a machine without
+    /// SMT this is plain `--cpus`.
+    #[arg(long, requires = "cpus")]
+    cores: bool,
+
     /// Exit code to use when `-n`/`-w` cannot acquire the lock.
     #[arg(
         short = 'E',
@@ -142,7 +150,7 @@ struct Opts {
         long,
         conflicts_with_all = [
             "nonblock", "timeout", "shared", "exclusive", "tokens", "pool",
-            "lock_fd", "slot_fds", "cpus", "unlock", "label",
+            "lock_fd", "slot_fds", "cpus", "cores", "unlock", "label",
         ]
     )]
     status: bool,
@@ -333,7 +341,8 @@ fn run_wrap_weighted(
 
     let started = Instant::now();
     let blocking = pool::Blocking::from_opts(opts.nonblock, opts.timeout);
-    let held = pool::acquire(lockfile, file, tokens, pool, blocking, opts.verbose)
+    let slots = pool_slots(opts, pool)?;
+    let held = pool::acquire(lockfile, file, tokens, &slots, blocking, opts.verbose)
         .context("acquiring weighted lock")?;
     let Some(held) = held else {
         if opts.verbose {
@@ -347,8 +356,14 @@ fn run_wrap_weighted(
         return Ok(opts.conflict_exit_code);
     };
     if opts.verbose {
+        // A writer holds no slots; a `--cores` reader may hold more than it asked for.
+        let got = if held.slots.is_empty() {
+            tokens
+        } else {
+            held.slots.len()
+        };
         eprintln!(
-            "flock: acquired {tokens}/{pool} tokens after {:.3}s",
+            "flock: acquired {got}/{pool} tokens after {:.3}s",
             started.elapsed().as_secs_f64()
         );
     }
@@ -385,6 +400,17 @@ fn run_wrap_weighted(
     drop(_holder); // sidecar removed
     drop(held); // then release every token fd (the kernel would too, on death)
     Ok(code)
+}
+
+/// The groups the pool's slots are taken in: a physical core's with `--cores`,
+/// one slot each otherwise.
+fn pool_slots(opts: &Opts, pool: usize) -> Result<pool::Slots> {
+    if opts.cores {
+        let groups = cpus::core_groups(pool, &cpus::online()?, cpus::siblings);
+        Ok(pool::Slots::cores(groups))
+    } else {
+        Ok(pool::Slots::single(pool))
+    }
 }
 
 /// Spawn the child command and map its outcome to the exit code `flock` should
@@ -517,12 +543,13 @@ fn run_fd_weighted(opts: &Opts) -> Result<i32> {
     let lockfile = Path::new(&opts.target);
     let started = Instant::now();
     let blocking = pool::Blocking::from_opts(opts.nonblock, opts.timeout);
+    let slots = pool_slots(opts, pool)?;
     let held = pool::acquire_fd(
         lockfile,
         lock_fd,
         &slot_fds,
         tokens,
-        pool,
+        &slots,
         blocking,
         opts.verbose,
     )
@@ -549,8 +576,14 @@ fn run_fd_weighted(opts: &Opts) -> Result<i32> {
         }
     }
     if opts.verbose {
+        // A writer holds no slots; a `--cores` reader may hold more than it asked for.
+        let got = if indices.is_empty() {
+            tokens
+        } else {
+            indices.len()
+        };
         eprintln!(
-            "flock: acquired {tokens}/{pool} tokens on inherited fds after {:.3}s",
+            "flock: acquired {got}/{pool} tokens on inherited fds after {:.3}s",
             started.elapsed().as_secs_f64()
         );
     }

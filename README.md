@@ -247,6 +247,40 @@ not confined: it has the whole box. If confinement fails (a cpuset that
 excludes those CPUs), wrap mode runs the command unconfined and says so.
 The tokens are still held.
 
+#### Whole physical cores: `--cores` (Linux)
+
+On a machine with SMT (hyperthreading), two CPUs can be two threads of one
+physical core, sharing its execution units and caches. `--cpus` alone keeps
+holders on disjoint CPUs, but not on disjoint *cores*: a reader can get one
+thread of a core while another holder runs on its sibling, and each gets
+roughly half a core when both are busy. That is invisible to a CPU count and
+slows a run with wall-clock expectations (a browser test suite) for no
+reason it can see.
+
+With `--cores` (it needs `--cpus`), a reader takes its slots in whole cores:
+every slot whose CPU shares a core with one it holds, read from each CPU's
+`topology/thread_siblings_list`. `--tokens` is rounded up to whole cores (3
+tokens on a two-thread-per-core machine hold 4 CPUs), and a core with any
+thread held by another reader is skipped. So no other `--cpus` holder, `--cores` or
+not, ever runs on a sibling of a `--cores` reader's CPUs. A CPU whose
+topology cannot be read counts as a core of its own, so without SMT this is
+plain `--cpus`. Give it with `--pool` equal to the machine's CPU count, as
+`--cpus` asks: a CPU whose sibling has no slot in a smaller pool is a core
+of one slot, so an unpooled process may still run on that sibling. A
+reader may hold more slots than its `--tokens`, and `--status` shows the
+slots held.
+
+```bash
+flock --cpus --cores --tokens 8 --pool "$(nproc --all)" /tmp/box.lock pnpm playwright test
+```
+
+Every participant passing `--cores` also packs the box better: readers
+without it take the lowest free slots, which on a machine that numbers one
+thread of every core before the second threads (CPU `i` and `i + cores`)
+leaves half-used cores that a `--cores` reader must wait past. A `--cores`
+reader waiting for whole cores holds the allocator like any waiting reader,
+so the readers queued behind it wait too.
+
 ### Options
 
 | Flag | Description |
@@ -260,6 +294,7 @@ The tokens are still held.
 | `--lock-fd <FD>` | Descriptor-mode weighted acquire: the caller's inherited fd on the lockfile itself. Requires `--tokens`. |
 | `--slot-fds <SPEC>` | Descriptor-mode weighted reader (`K < N`): the caller's inherited fds on the `N` slot files, in slot order — an inclusive range `FIRST-LAST` or a comma list. Requires `--lock-fd`. |
 | `--cpus` | Weighted mode, Linux: confine a reader to the CPUs of its slots (slot `i` is the `i`-th online CPU); descriptor mode prints them on a second stdout line instead. Requires `--tokens`. |
+| `--cores` | With `--cpus`: a reader takes whole physical cores, every slot whose CPU shares a core with one it holds; `--tokens` rounds up to whole cores. Requires `--cpus`. |
 | `-E`, `--conflict-exit-code <N>` | Exit code to use when `-n`/`-w` cannot acquire the lock (default `1`, matching util-linux). |
 | `-u`, `--unlock` | Descriptor mode only: release the lock held on `<fd>` (`flock -u <fd>`). |
 | `--label <TEXT>` | Record a human-readable label in the holder sidecar so a waiter can report who holds the lock (wrap mode). |

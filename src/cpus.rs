@@ -14,6 +14,15 @@
 //! caller on the box maps a slot to the same CPU whatever its own affinity. A
 //! pool larger than the online count wraps around. A full-pool writer holds no
 //! slots and is not confined: it has the whole box.
+//!
+//! `--cores` makes a token a *physical core's share*: a reader takes its slots
+//! in whole cores, every slot whose CPU shares a core with one it holds, so no
+//! other holder runs on a sibling thread of its CPUs (an SMT sibling shares the
+//! core's execution units and caches, and halves what each thread gets when
+//! both are busy). The cores come from each CPU's
+//! `topology/thread_siblings_list`; a CPU whose topology cannot be read is a
+//! core of its own, as is every CPU of a machine without SMT, which is
+//! `--cpus` unchanged.
 
 use anyhow::{Context, Result, bail};
 
@@ -23,6 +32,61 @@ pub fn for_slots(indices: &[usize], online: &[usize]) -> Vec<usize> {
     cpus.sort_unstable();
     cpus.dedup();
     cpus
+}
+
+/// The pool's slots grouped into the physical cores their CPUs belong to.
+///
+/// Each group lists slot indices in ascending order, and groups come in the
+/// order of their lowest slot, so a sweep over the groups visits the pool in
+/// slot order a core at a time. `siblings(cpu)` is the CPUs sharing `cpu`'s
+/// core (the CPU itself included), or `None` when unknown, which makes it a
+/// core of its own. Slots that wrap onto the same CPU (a pool larger than the
+/// online count) share its core's group. A pool smaller than the online count
+/// leaves out the CPUs of its last slots' siblings, so those slots are cores
+/// of one slot: holders still never share a core, but an unpooled process may
+/// run on the sibling.
+pub fn core_groups(
+    pool: usize,
+    online: &[usize],
+    siblings: impl Fn(usize) -> Option<Vec<usize>>,
+) -> Vec<Vec<usize>> {
+    let mut keys: Vec<Vec<usize>> = Vec::new();
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    for slot in 0..pool {
+        let cpu = online[slot % online.len()];
+        let mut key = siblings(cpu)
+            .filter(|s| s.contains(&cpu))
+            .unwrap_or_else(|| vec![cpu]);
+        key.sort_unstable();
+        key.dedup();
+        // Overlapping, not equal: a CPU whose own list could not be read still
+        // joins the core a sibling's list puts it in.
+        match keys.iter().position(|k| k.iter().any(|c| key.contains(c))) {
+            Some(g) => {
+                keys[g].extend(key);
+                keys[g].sort_unstable();
+                keys[g].dedup();
+                groups[g].push(slot);
+            }
+            None => {
+                keys.push(key);
+                groups.push(vec![slot]);
+            }
+        }
+    }
+    groups
+}
+
+/// The CPUs sharing `cpu`'s physical core, from sysfs; `None` when it cannot be read.
+#[cfg(target_os = "linux")]
+pub fn siblings(cpu: usize) -> Option<Vec<usize>> {
+    let path = format!("/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list");
+    parse_list(&std::fs::read_to_string(path).ok()?).ok()
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn siblings(_cpu: usize) -> Option<Vec<usize>> {
+    None
 }
 
 /// Parse a kernel cpulist (`0-3,8,10-11`).
@@ -142,6 +206,56 @@ mod tests {
             for_slots(&[2, 6], &online),
             vec![4],
             "slot 6 wraps onto slot 2's CPU"
+        );
+    }
+
+    /// A Threadripper's numbering: CPU `i` and `i + 4` share a core.
+    fn split_pairs(cpu: usize) -> Option<Vec<usize>> {
+        Some(vec![cpu % 4, cpu % 4 + 4])
+    }
+
+    #[test]
+    fn slots_group_by_the_core_of_their_cpu() {
+        let online: Vec<usize> = (0..8).collect();
+        assert_eq!(
+            core_groups(8, &online, split_pairs),
+            vec![vec![0, 4], vec![1, 5], vec![2, 6], vec![3, 7]]
+        );
+        let adjacent = |cpu: usize| Some(vec![cpu & !1, cpu | 1]);
+        assert_eq!(
+            core_groups(4, &[0, 1, 2, 3], adjacent),
+            vec![vec![0, 1], vec![2, 3]]
+        );
+    }
+
+    #[test]
+    fn an_unknown_or_offline_topology_leaves_each_cpu_a_core_of_its_own() {
+        let online = [0, 1, 2];
+        assert_eq!(
+            core_groups(3, &online, |_| None),
+            vec![vec![0], vec![1], vec![2]]
+        );
+        // A siblings list that does not name the CPU itself is not believed.
+        assert_eq!(
+            core_groups(2, &[0, 1], |_| Some(vec![7])),
+            vec![vec![0], vec![1]]
+        );
+    }
+
+    #[test]
+    fn a_cpu_whose_list_is_unreadable_joins_the_core_its_sibling_names() {
+        let half = |cpu: usize| (cpu < 2).then(|| vec![cpu, cpu + 2]);
+        assert_eq!(
+            core_groups(4, &[0, 1, 2, 3], half),
+            vec![vec![0, 2], vec![1, 3]]
+        );
+    }
+
+    #[test]
+    fn wrapped_slots_join_their_cpus_core() {
+        assert_eq!(
+            core_groups(6, &[0, 1, 2, 3], |cpu| Some(vec![cpu & !1, cpu | 1])),
+            vec![vec![0, 1, 4, 5], vec![2, 3]]
         );
     }
 }

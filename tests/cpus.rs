@@ -8,6 +8,12 @@
 //! - `without_the_flag_nothing_is_confined`: plain weighted mode is unchanged.
 //! - `descriptor_mode_prints_the_cpus_for_the_caller`: the fd form prints the
 //!   held slots' CPUs on a second line, and nothing extra without the flag.
+//! - `a_cores_reader_never_shares_a_core_with_another_holder`: with `--cores`, a
+//!   reader beside a one-CPU holder skips that CPU's core and takes a whole free
+//!   one (on an SMT machine; elsewhere it says it skipped).
+//! - `a_cores_reader_rounds_its_tokens_up_to_whole_cores`: an odd weight takes
+//!   every sibling of each CPU it gets.
+//! - `cores_needs_cpus`: `--cores` is refused without `--cpus`.
 #![cfg(target_os = "linux")]
 
 use std::fs;
@@ -26,15 +32,7 @@ fn bin() -> &'static str {
 
 /// The machine's online CPUs, expanded from `/sys/devices/system/cpu/online`.
 fn online() -> Vec<usize> {
-    let text = fs::read_to_string("/sys/devices/system/cpu/online").unwrap();
-    let mut cpus = Vec::new();
-    for part in text.trim().split(',') {
-        match part.split_once('-') {
-            Some((a, b)) => cpus.extend(a.parse::<usize>().unwrap()..=b.parse().unwrap()),
-            None => cpus.push(part.parse().unwrap()),
-        }
-    }
-    cpus
+    parse_cpulist(&fs::read_to_string("/sys/devices/system/cpu/online").unwrap())
 }
 
 /// The kernel's cpulist form of sorted CPUs, as /proc/<pid>/status prints it.
@@ -210,4 +208,110 @@ exec 3<>"{lock}.slots/00" 4<>"{lock}.slots/01" 5<>"{lock}.slots/02" 6<>"{lock}.s
     check!(lines.len() == 2, "held fds, then CPUs; got {with:?}");
     check!(lines[1] == cpulist(&online[0..3]));
     check!(run("").lines().count() == 1, "no CPU line without --cpus");
+}
+
+/// The online CPUs sharing `cpu`'s physical core, `cpu` included.
+fn siblings_of(cpu: usize) -> Vec<usize> {
+    let path = format!("/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list");
+    let online = online();
+    let mut cpus = parse_cpulist(&fs::read_to_string(path).unwrap());
+    cpus.retain(|c| online.contains(c));
+    cpus
+}
+
+fn parse_cpulist(text: &str) -> Vec<usize> {
+    let mut cpus = Vec::new();
+    for part in text.trim().split(',') {
+        match part.split_once('-') {
+            Some((a, b)) => cpus.extend(a.parse::<usize>().unwrap()..=b.parse().unwrap()),
+            None => cpus.push(part.parse().unwrap()),
+        }
+    }
+    cpus
+}
+
+/// Whether the first online CPU shares its core with another: an SMT machine.
+fn smt() -> bool {
+    let shared = enough_cpus() && siblings_of(online()[0]).len() > 1;
+    if !shared {
+        eprintln!("skipped: needs a machine whose cores run two threads");
+    }
+    shared
+}
+
+#[test]
+fn a_cores_reader_never_shares_a_core_with_another_holder() {
+    if !smt() {
+        return;
+    }
+    let dir = TempDir::new().unwrap();
+    let lock = dir.child("lock");
+    let online = online();
+    let pool = online.len();
+
+    let single = dir.child("single");
+    let _a = Wrapped::spawn(lock.path(), &["--cpus"], 1, pool, single.path());
+    check!(read_when_written(single.path()) == cpulist(&online[0..1]));
+
+    let taken = siblings_of(online[0]);
+    let free_core = online
+        .iter()
+        .map(|&cpu| siblings_of(cpu))
+        .find(|core| !core.iter().any(|c| taken.contains(c)))
+        .unwrap();
+    let whole = dir.child("whole");
+    let _b = Wrapped::spawn(
+        lock.path(),
+        &["--cpus", "--cores"],
+        free_core.len(),
+        pool,
+        whole.path(),
+    );
+    check!(
+        read_when_written(whole.path()) == cpulist(&free_core),
+        "the cores reader skips CPU {}'s core, half held, for the first whole free one",
+        online[0]
+    );
+}
+
+#[test]
+fn a_cores_reader_rounds_its_tokens_up_to_whole_cores() {
+    if !smt() {
+        return;
+    }
+    let dir = TempDir::new().unwrap();
+    let out = dir.child("out");
+    let pool = online().len();
+    let _r = Wrapped::spawn(
+        dir.child("lock").path(),
+        &["--cpus", "--cores"],
+        3,
+        pool,
+        out.path(),
+    );
+    let got = parse_cpulist(&read_when_written(out.path()));
+    check!(
+        got.len() > 3,
+        "3 tokens round up to whole cores; got {got:?}"
+    );
+    for &cpu in &got {
+        let core = siblings_of(cpu);
+        check!(
+            core.iter().all(|c| got.contains(c)),
+            "CPU {cpu}'s core {core:?} is held whole; got {got:?}"
+        );
+    }
+}
+
+#[test]
+fn cores_needs_cpus() {
+    let dir = TempDir::new().unwrap();
+    let out = ProcCommand::new(bin())
+        .args(["--cores", "--tokens", "1", "--pool", "2"])
+        .arg(dir.child("lock").path())
+        .arg("true")
+        .output()
+        .unwrap();
+    check!(!out.status.success());
+    check!(String::from_utf8_lossy(&out.stderr).contains("--cpus"));
 }

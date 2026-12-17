@@ -31,7 +31,10 @@
 //!   smaller one would fit.
 //! - **`<lockfile>.slots/NN`** — the pool itself: `N` slot files, each an
 //!   exclusive `flock`. A `K`-token reader holds `K` distinct slot fds for its
-//!   run; the count of taken slots *is* the pool's occupancy. A writer takes no
+//!   run; the count of taken slots *is* the pool's occupancy. The slots come in
+//!   *groups* the allocator takes whole or not at all: one slot each, or with
+//!   `--cores` the slots of one physical core (`cpus::core_groups`), so a
+//!   reader's `K` is rounded up to whole groups. A writer takes no
 //!   slots — its exclusive hold on the resource lock already excludes readers.
 //!
 //! ## Why the gate is exclusive, not shared
@@ -174,10 +177,11 @@ pub fn acquire(
     lockfile: &Path,
     main_file: File,
     tokens: usize,
-    pool: usize,
+    slots: &Slots,
     blocking: Blocking,
     verbose: bool,
 ) -> Result<Option<Held>> {
+    let pool = slots.pool();
     debug_assert!(tokens >= 1 && tokens <= pool);
 
     let intent = open_lockfile(&sibling(lockfile, ".intent")).context("opening intent gate")?;
@@ -228,13 +232,13 @@ pub fn acquire(
         .collect::<Result<_>>()?;
     let refs: Vec<&File> = slot_files.iter().collect();
     // A returned `None` releases everything by dropping `slot_files`/`main_file`.
-    let Some(indices) = allocate_indices(&refs, tokens, blocking)? else {
+    let Some(indices) = allocate_indices(&refs, &slots.groups, tokens, blocking)? else {
         return Ok(None);
     };
     drop(refs);
     drop(alloc);
 
-    let mut guards = Vec::with_capacity(tokens + 1);
+    let mut guards = Vec::with_capacity(indices.len() + 1);
     guards.push(main_file);
     // Keep only the slot files we actually locked; dropping the others releases
     // them. Order within `guards` does not matter — each is held for its Drop.
@@ -322,13 +326,14 @@ pub fn acquire_fd(
     main_fd: i32,
     slot_fds: &[i32],
     tokens: usize,
-    pool: usize,
+    slots: &Slots,
     blocking: Blocking,
     verbose: bool,
 ) -> Result<Option<Vec<usize>>> {
     use std::mem::ManuallyDrop;
     use std::os::unix::io::FromRawFd as _;
 
+    let pool = slots.pool();
     debug_assert!(tokens >= 1 && tokens <= pool);
 
     let intent = open_lockfile(&sibling(lockfile, ".intent")).context("opening intent gate")?;
@@ -406,7 +411,7 @@ pub fn acquire_fd(
     // `Err` or `None` from `allocate_indices` releases the swept slots too.
     guard.cover(slot_fds);
     let refs: Vec<&File> = slot_files.iter().map(|f| &**f).collect();
-    let Some(indices) = allocate_indices(&refs, tokens, blocking)? else {
+    let Some(indices) = allocate_indices(&refs, &slots.groups, tokens, blocking)? else {
         return Ok(None);
     };
 
@@ -421,15 +426,17 @@ pub fn acquire_fd(
     _main_fd: i32,
     _slot_fds: &[i32],
     _tokens: usize,
-    _pool: usize,
+    _slots: &Slots,
     _blocking: Blocking,
     _verbose: bool,
 ) -> Result<Option<Vec<usize>>> {
     anyhow::bail!("descriptor lock mode is only supported on unix");
 }
 
-/// Grab `tokens` distinct free slots out of `slots` (length `pool`), holding the
-/// allocator lock. Returns the indices locked, with those locks held on the
+/// Grab at least `tokens` distinct free slots out of `slots` (length `pool`) in
+/// whole `groups` (which partition the pool), holding the allocator lock: a
+/// group is taken only when every slot of it is free, so the count is `tokens`
+/// rounded up to whole groups. Returns the indices locked, with those locks held on the
 /// passed `File`s. Shared by wrap ([`acquire`]) and descriptor ([`acquire_fd`])
 /// mode: every slot lock here is a non-blocking attempt, so it is safe on the
 /// caller's borrowed fds as well as on owned ones. On a `None` return the
@@ -448,23 +455,25 @@ pub fn acquire_fd(
 /// lock is held all that time, every other waiter stalls too.
 fn allocate_indices(
     slots: &[&File],
+    groups: &[Vec<usize>],
     tokens: usize,
     blocking: Blocking,
 ) -> Result<Option<Vec<usize>>> {
     let mut held: Vec<usize> = Vec::with_capacity(tokens);
     loop {
-        for (i, slot) in slots.iter().enumerate() {
-            if held.len() == tokens {
+        for group in groups {
+            if held.len() >= tokens {
                 break;
             }
-            if held.contains(&i) {
+            if held.contains(&group[0]) {
                 continue;
             }
-            if try_lock(slot, false)? {
-                held.push(i);
+            if try_lock_group(slots, group)? {
+                held.extend(group);
             }
         }
-        if held.len() == tokens {
+        if held.len() >= tokens {
+            held.sort_unstable();
             return Ok(Some(held));
         }
         let pause = match blocking {
@@ -479,5 +488,93 @@ fn allocate_indices(
             }
         };
         thread::sleep(pause);
+    }
+}
+
+/// Lock every slot of `group`, or none: a slot already taken releases the ones
+/// this call locked before it.
+fn try_lock_group(slots: &[&File], group: &[usize]) -> Result<bool> {
+    for (n, &i) in group.iter().enumerate() {
+        if !try_lock(slots[i], false)? {
+            for &taken in &group[..n] {
+                slots[taken].unlock()?;
+            }
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// A pool's slots, in the groups a reader takes them in: each group whole or
+/// not at all. The groups partition `0..pool`.
+pub struct Slots {
+    groups: Vec<Vec<usize>>,
+}
+
+impl Slots {
+    /// One group per slot: plain weighted mode, and `--cpus` without `--cores`.
+    pub fn single(pool: usize) -> Self {
+        Slots {
+            groups: (0..pool).map(|i| vec![i]).collect(),
+        }
+    }
+
+    /// A physical core's slots per group (`--cores`; see `cpus::core_groups`).
+    pub fn cores(groups: Vec<Vec<usize>>) -> Self {
+        Slots { groups }
+    }
+
+    pub fn pool(&self) -> usize {
+        self.groups.iter().map(Vec::len).sum()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn slot_files(dir: &Path, n: usize) -> Vec<File> {
+        (0..n).map(|i| open_slot(dir, i).unwrap()).collect()
+    }
+
+    #[test]
+    fn a_group_is_taken_whole_or_not_at_all() {
+        let dir = assert_fs::TempDir::new().unwrap();
+        let mine = slot_files(dir.path(), 4);
+        let other = slot_files(dir.path(), 4);
+        // Another holder has slot 1: the second slot of the first core.
+        assert!(try_lock(&other[1], false).unwrap());
+        let refs: Vec<&File> = mine.iter().collect();
+        let cores = Slots::cores(vec![vec![0, 1], vec![2, 3]]);
+
+        let got = allocate_indices(&refs, &cores.groups, 2, Blocking::Nonblock).unwrap();
+        assert_eq!(got, Some(vec![2, 3]), "the half-held core is skipped");
+        assert!(
+            try_lock(&other[0], false).unwrap(),
+            "slot 0, locked while trying the half-held core, was released"
+        );
+    }
+
+    #[test]
+    fn tokens_round_up_to_whole_groups() {
+        let dir = assert_fs::TempDir::new().unwrap();
+        let mine = slot_files(dir.path(), 4);
+        let refs: Vec<&File> = mine.iter().collect();
+        let cores = Slots::cores(vec![vec![0, 2], vec![1, 3]]);
+        let got = allocate_indices(&refs, &cores.groups, 3, Blocking::Nonblock).unwrap();
+        assert_eq!(got, Some(vec![0, 1, 2, 3]));
+        assert_eq!(cores.pool(), 4);
+    }
+
+    #[test]
+    fn a_refused_request_reports_none() {
+        let dir = assert_fs::TempDir::new().unwrap();
+        let mine = slot_files(dir.path(), 2);
+        let other = slot_files(dir.path(), 2);
+        assert!(try_lock(&other[0], false).unwrap());
+        let refs: Vec<&File> = mine.iter().collect();
+        let cores = Slots::cores(vec![vec![0, 1]]);
+        let got = allocate_indices(&refs, &cores.groups, 1, Blocking::Nonblock).unwrap();
+        assert_eq!(got, None);
     }
 }
