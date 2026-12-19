@@ -268,7 +268,7 @@ dependencies = [
 
 [[package]]
 name = "flock"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "anyhow",
  "assert2",

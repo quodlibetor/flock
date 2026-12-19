@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.0.8](https://github.com/quodlibetor/flock/compare/v0.0.7...v0.0.8) - 2026-12-19
+
+### 🚀 Features
+
+- --cores gives a weighted reader whole physical cores by [@quodlibetor](https://github.com/quodlibetor) in [605f631](https://github.com/quodlibetor/flock/commit/605f6318bc5ae2556ccaac510005444ef1cc8d42)
+
 ## [0.0.7](https://github.com/quodlibetor/flock/compare/v0.0.6...v0.0.7) - 2026-12-13
 
 ### 🚀 Features
