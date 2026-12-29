@@ -281,6 +281,25 @@ leaves half-used cores that a `--cores` reader must wait past. A `--cores`
 reader waiting for whole cores holds the allocator like any waiting reader,
 so the readers queued behind it wait too.
 
+#### Tokens a run did not need (Linux)
+
+In wrap mode with `--cpus`, `flock` samples the CPUs the command keeps busy
+once a second, and when it exits says so on stderr if it needed far fewer than
+it held:
+
+```text
+flock: warning: E2E held 14 CPUs for 130s but needed about 4.4 (95th percentile; mean 1.6): --tokens 5 would have been enough
+```
+
+It warns when the 95th percentile of the samples is under half the CPUs held,
+at least 4 of them were to spare, and they were held for 30 seconds or more
+(`--usage-warning-after`). A second in which the held CPUs were at least 90%
+busy, whoever kept them so, counts as needing all of them, so a run crowded out
+by processes outside the pool is not blamed for it. The warning changes neither
+the locking nor the exit code. `--no-usage-warning` turns it off, for a weight
+that stands for something else, such as memory. A full-pool writer is never
+judged, and neither is a holder in descriptor mode, where `flock` has exited.
+
 ### Options
 
 | Flag | Description |
@@ -295,6 +314,8 @@ so the readers queued behind it wait too.
 | `--slot-fds <SPEC>` | Descriptor-mode weighted reader (`K < N`): the caller's inherited fds on the `N` slot files, in slot order — an inclusive range `FIRST-LAST` or a comma list. Requires `--lock-fd`. |
 | `--cpus` | Weighted mode, Linux: confine a reader to the CPUs of its slots (slot `i` is the `i`-th online CPU); descriptor mode prints them on a second stdout line instead. Requires `--tokens`. |
 | `--cores` | With `--cpus`: a reader takes whole physical cores, every slot whose CPU shares a core with one it holds; `--tokens` rounds up to whole cores. Requires `--cpus`. |
+| `--no-usage-warning` | With `--cpus`, wrap mode: don't warn when the command needed far fewer CPUs than it held. |
+| `--usage-warning-after <SECONDS>` | With `--cpus`, wrap mode: warn only when the tokens were held at least this long (default `30`). |
 | `-E`, `--conflict-exit-code <N>` | Exit code to use when `-n`/`-w` cannot acquire the lock (default `1`, matching util-linux). |
 | `-u`, `--unlock` | Descriptor mode only: release the lock held on `<fd>` (`flock -u <fd>`). |
 | `--label <TEXT>` | Record a human-readable label in the holder sidecar so a waiter can report who holds the lock (wrap mode). |

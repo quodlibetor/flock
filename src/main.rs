@@ -28,7 +28,7 @@
 
 use std::fs::{OpenOptions, TryLockError};
 use std::io::{self, ErrorKind};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command as ProcCommand;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
@@ -44,6 +44,8 @@ mod pool;
 mod proc;
 #[cfg(target_os = "linux")]
 mod status;
+#[cfg(target_os = "linux")]
+mod usage;
 
 /// Run a command while holding an OS-managed file lock, or lock an inherited
 /// file descriptor.
@@ -124,6 +126,33 @@ struct Opts {
     #[arg(long, requires = "cpus")]
     cores: bool,
 
+    /// With `--cpus`, wrap mode: don't warn when the command needed far fewer
+    /// CPUs than it held. For a weight that stands for something other than
+    /// CPU, such as memory.
+    #[arg(long, requires = "cpus")]
+    no_usage_warning: bool,
+
+    /// With `--cpus`, wrap mode: warn about unneeded tokens only when they were
+    /// held at least this many seconds.
+    #[arg(
+        long,
+        value_name = "SECONDS",
+        default_value_t = 30.0,
+        requires = "cpus"
+    )]
+    usage_warning_after: f64,
+
+    /// Where the usage warning reads each CPU's busy time. For tests: a file
+    /// that never changes is a machine that is never crowded.
+    #[arg(
+        long,
+        value_name = "PATH",
+        default_value = "/proc/stat",
+        requires = "cpus",
+        hide = true
+    )]
+    usage_cpu_times: PathBuf,
+
     /// Exit code to use when `-n`/`-w` cannot acquire the lock.
     #[arg(
         short = 'E',
@@ -152,7 +181,8 @@ struct Opts {
         long,
         conflicts_with_all = [
             "nonblock", "timeout", "shared", "exclusive", "tokens", "pool",
-            "lock_fd", "slot_fds", "cpus", "cores", "unlock", "label",
+            "lock_fd", "slot_fds", "cpus", "cores", "no_usage_warning",
+            "usage_warning_after", "usage_cpu_times", "unlock", "label",
         ]
     )]
     status: bool,
@@ -340,6 +370,8 @@ fn run_wrap_weighted(
     if opts.cpus {
         cpus::online()?; // refuse up front, before taking anything, where --cpus cannot work
     }
+    let usage_warning_after = Duration::try_from_secs_f64(opts.usage_warning_after)
+        .map_err(|_| anyhow::anyhow!("--usage-warning-after must be a number of seconds"))?;
 
     let started = Instant::now();
     let blocking = pool::Blocking::from_opts(opts.nonblock, opts.timeout);
@@ -374,24 +406,28 @@ fn run_wrap_weighted(
     // writer holds it exclusive. Record that in the diagnostic sidecar.
     let _holder = holder::write(lockfile, opts.label.as_deref(), tokens < pool);
 
+    // The CPUs the command is confined to and the online ones, when it is.
+    let mut confined_to = None;
     if opts.cpus && !held.slots.is_empty() {
         // The child inherits this thread's affinity. A confinement that fails
         // (a cpuset that excludes the slots' CPUs) leaves the run unconfined
         // rather than refused: the tokens are still held and counted.
         let confined = cpus::online().and_then(|online| {
             let mine = cpus::for_slots(&held.slots, &online);
-            cpus::confine(&mine).map(|()| mine)
+            cpus::confine(&mine).map(|()| (mine, online))
         });
         match confined {
-            Ok(mine) if opts.verbose => {
-                eprintln!("flock: running on CPUs {}", cpus::format_list(&mine))
+            Ok((mine, online)) => {
+                if opts.verbose {
+                    eprintln!("flock: running on CPUs {}", cpus::format_list(&mine));
+                }
+                confined_to = Some((mine, online));
             }
-            Ok(_) => {}
             Err(err) => eprintln!("flock: running unconfined: {err:#}"),
         }
     }
 
-    let code = run_child(opts);
+    let code = run_watched(opts, confined_to, usage_warning_after);
 
     // Same order as run_wrap_exclusive: remove the sidecar BEFORE releasing the
     // tokens. The sidecar is advisory-only, but releasing first would open a
@@ -402,6 +438,36 @@ fn run_wrap_weighted(
     drop(_holder); // sidecar removed
     drop(held); // then release every token fd (the kernel would too, on death)
     Ok(code)
+}
+
+/// Run the child, and warn on stderr if it needed far fewer CPUs than the ones
+/// it was confined to. A command that was not confined is not judged: its
+/// tokens count something else, or it has the whole box.
+#[cfg(target_os = "linux")]
+fn run_watched(
+    opts: &Opts,
+    confined_to: Option<(Vec<usize>, Vec<usize>)>,
+    warn_after: Duration,
+) -> i32 {
+    let monitor = confined_to
+        .filter(|_| !opts.no_usage_warning)
+        .and_then(|(mine, online)| {
+            usage::Monitor::start(mine, &online, opts.usage_cpu_times.clone())
+        });
+    let code = run_child(opts);
+    if let Some(warning) = monitor.and_then(|m| m.finish(warn_after, opts.label.as_deref())) {
+        eprintln!("{warning}");
+    }
+    code
+}
+
+#[cfg(not(target_os = "linux"))]
+fn run_watched(
+    opts: &Opts,
+    _confined_to: Option<(Vec<usize>, Vec<usize>)>,
+    _warn_after: Duration,
+) -> i32 {
+    run_child(opts)
 }
 
 /// The groups the pool's slots are taken in: a physical core's with `--cores`,
