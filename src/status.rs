@@ -21,8 +21,10 @@
 //!
 //! ## Idle holders
 //!
-//! A holder's process tree is sampled twice, `--sample` apart. A holder up for
-//! at least `--idle-after` whose whole tree used less than [`IDLE_CPU_SHARE`] of
+//! A holder's processes are sampled twice, `--sample` apart: its process tree,
+//! and whatever else runs confined to its slots' CPUs (a detached process can
+//! hold the tokens of a run that is not below it). A holder up for at least
+//! `--idle-after` whose processes together used less than [`IDLE_CPU_SHARE`] of
 //! one CPU over the sample is flagged idle, and `--status` exits
 //! [`EXIT_IDLE_HOLDER`]. The process's age stands in for how long it has held
 //! its tokens, which `/proc` does not record: a process that has just acquired
@@ -35,17 +37,18 @@ use std::fs;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::Path;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
 
-use crate::holder;
+use crate::proc::{Group, Proc, clock_ticks_per_sec, pids, read_procs, ticks_between};
+use crate::{cpus, holder};
 
 /// Exit code of `--status` when at least one holder is flagged idle.
 pub const EXIT_IDLE_HOLDER: i32 = 3;
 
-/// A holder whose process tree used less than this share of one CPU over the
+/// A holder whose processes used less than this share of one CPU over the
 /// sample is idle.
 const IDLE_CPU_SHARE: f64 = 0.02;
 
@@ -157,48 +160,6 @@ fn pool_files(lockfile: &Path) -> Result<(HashMap<FileKey, PoolFile>, usize)> {
     Ok((files, pool))
 }
 
-/// What `/proc/<pid>/stat` says about one process.
-#[derive(Clone, Copy)]
-struct Proc {
-    ppid: i32,
-    /// utime + stime + cutime + cstime, in clock ticks: its own CPU and that of
-    /// the children it has reaped, so a child that exits mid-sample still counts.
-    cpu_ticks: u64,
-    /// When it started, in clock ticks since boot.
-    start_ticks: u64,
-}
-
-fn read_proc(pid: i32) -> Option<Proc> {
-    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    // Fields after the command name, which is parenthesised and may hold
-    // spaces or parentheses itself: field 3 (state) is index 0.
-    let rest = &stat[stat.rfind(')')? + 1..];
-    let fields: Vec<&str> = rest.split_whitespace().collect();
-    let num = |field: usize| -> Option<u64> { fields.get(field - 3)?.parse().ok() };
-    Some(Proc {
-        ppid: fields.get(1)?.parse().ok()?,
-        cpu_ticks: num(14)? + num(15)? + num(16)? + num(17)?,
-        start_ticks: num(22)?,
-    })
-}
-
-fn pids() -> Vec<i32> {
-    let Ok(entries) = fs::read_dir("/proc") else {
-        return Vec::new();
-    };
-    entries
-        .flatten()
-        .filter_map(|e| e.file_name().to_str()?.parse().ok())
-        .collect()
-}
-
-fn read_procs() -> HashMap<i32, Proc> {
-    pids()
-        .into_iter()
-        .filter_map(|pid| Some((pid, read_proc(pid)?)))
-        .collect()
-}
-
 fn cmdline(pid: i32) -> Vec<String> {
     fs::read(format!("/proc/{pid}/cmdline"))
         .map(|bytes| {
@@ -300,49 +261,6 @@ fn parties(held: &[(i32, PoolFile, bool)], procs: &HashMap<i32, Proc>) -> BTreeM
     parties
 }
 
-/// Every descendant of `root`, `root` included.
-fn tree(root: i32, procs: &HashMap<i32, Proc>) -> BTreeSet<i32> {
-    let mut children: HashMap<i32, Vec<i32>> = HashMap::new();
-    for (&pid, proc) in procs {
-        children.entry(proc.ppid).or_default().push(pid);
-    }
-    let mut tree = BTreeSet::from([root]);
-    let mut stack = vec![root];
-    while let Some(pid) = stack.pop() {
-        for &child in children.get(&pid).into_iter().flatten() {
-            if tree.insert(child) {
-                stack.push(child);
-            }
-        }
-    }
-    tree
-}
-
-/// CPU ticks `root`'s tree used between two snapshots. A process present in
-/// both counts its growth; one that started in between counts in full; one
-/// that exited was reaped into an ancestor's cutime/cstime.
-fn tree_ticks(root: i32, before: &HashMap<i32, Proc>, after: &HashMap<i32, Proc>) -> u64 {
-    tree(root, after)
-        .into_iter()
-        .map(|pid| {
-            let now = after.get(&pid).map_or(0, |p| p.cpu_ticks);
-            match before.get(&pid) {
-                // The same pid, unless it was reused by a process started since.
-                Some(was) if was.start_ticks == after[&pid].start_ticks => {
-                    now.saturating_sub(was.cpu_ticks)
-                }
-                _ => now,
-            }
-        })
-        .sum()
-}
-
-fn clock_ticks_per_sec() -> f64 {
-    // SAFETY: sysconf takes no pointers and only reads a constant.
-    let ticks = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
-    if ticks > 0 { ticks as f64 } else { 100.0 }
-}
-
 fn uptime_secs() -> Result<f64> {
     let text = fs::read_to_string("/proc/uptime").context("reading /proc/uptime")?;
     text.split_whitespace()
@@ -373,7 +291,7 @@ struct Holder {
     /// Holds the lockfile exclusive: a full-pool writer, or a plain `flock` holder.
     whole_pool: bool,
     age_secs: f64,
-    /// The share of one CPU its process tree used over the sample; None with no sample.
+    /// The share of one CPU its processes used over the sample; None with no sample.
     cpu_share: Option<f64>,
     idle: bool,
     cwd: Option<String>,
@@ -431,25 +349,50 @@ pub fn run(lockfile: &Path, opts: &Options) -> Result<i32> {
         .filter(|(_, p)| p.alloc.is_none() && (!p.slots.is_empty() || p.main == Some(true)))
         .map(|(&pid, p)| (pid, p))
         .collect();
+    // Without the online CPUs a holder is its process tree alone.
+    let online = cpus::online().unwrap_or_default();
+    let groups: Vec<Group> = running
+        .iter()
+        .map(|(pid, party)| {
+            let slots: Vec<usize> = party.slots.iter().copied().collect();
+            let held = if online.is_empty() {
+                Vec::new()
+            } else {
+                cpus::for_slots(&slots, &online)
+            };
+            Group::new(*pid, &held, &online)
+        })
+        .collect();
     let sampled = !running.is_empty() && !opts.sample.is_zero();
-    let after = if sampled {
-        thread::sleep(opts.sample);
-        read_procs()
-    } else {
-        before.clone()
-    };
     let ticks_per_sec = clock_ticks_per_sec();
+    let cpu_shares: Vec<Option<f64>> = if sampled {
+        // Not `before`: finding the holders and waiters took time since.
+        let first = read_procs();
+        let started = Instant::now();
+        let were: Vec<_> = groups.iter().map(|g| g.members(&first)).collect();
+        thread::sleep(opts.sample);
+        let last = read_procs();
+        let secs = started.elapsed().as_secs_f64();
+        groups
+            .iter()
+            .zip(&were)
+            .map(|(group, were)| {
+                let ticks = ticks_between(&first, were, &last, &group.members(&last));
+                Some(ticks as f64 / ticks_per_sec / secs)
+            })
+            .collect()
+    } else {
+        vec![None; running.len()]
+    };
     let uptime = uptime_secs()?;
 
     let mut holders: Vec<Holder> = running
         .iter()
-        .map(|&(pid, party)| {
+        .zip(cpu_shares)
+        .map(|(&(pid, party), cpu_share)| {
             let age_secs = before
                 .get(&pid)
                 .map_or(0.0, |p| uptime - p.start_ticks as f64 / ticks_per_sec);
-            let cpu_share = sampled.then(|| {
-                tree_ticks(pid, &before, &after) as f64 / ticks_per_sec / opts.sample.as_secs_f64()
-            });
             let idle = cpu_share.is_some_and(|share| share < IDLE_CPU_SHARE)
                 && age_secs >= opts.idle_after.as_secs_f64();
             Holder {
@@ -567,7 +510,7 @@ fn render(r: &Report) -> String {
         };
         let idle = if h.idle {
             format!(
-                "  IDLE: up over {} and its process tree is using no CPU",
+                "  IDLE: up over {} and its processes are using no CPU",
                 duration(r.idle_after_secs)
             )
         } else {
@@ -669,7 +612,8 @@ mod tests {
                     pid,
                     Proc {
                         ppid,
-                        cpu_ticks: 0,
+                        own_ticks: 0,
+                        reaped_ticks: 0,
                         start_ticks: 0,
                     },
                 )

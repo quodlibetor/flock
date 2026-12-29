@@ -179,6 +179,49 @@ pub fn confine(_cpus: &[usize]) -> Result<()> {
     bail!("--cpus is only supported on Linux");
 }
 
+/// A set of CPUs as the kernel's affinity bitmask.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Mask([libc::c_ulong; Mask::WORDS]);
+
+#[cfg(target_os = "linux")]
+impl Mask {
+    const WORDS: usize =
+        std::mem::size_of::<libc::cpu_set_t>() / std::mem::size_of::<libc::c_ulong>();
+
+    /// `cpus` as a mask, without any CPU beyond what an affinity mask can name.
+    pub fn of(cpus: &[usize]) -> Self {
+        let bits = libc::c_ulong::BITS as usize;
+        let mut words = [0; Self::WORDS];
+        for &cpu in cpus {
+            if let Some(word) = words.get_mut(cpu / bits) {
+                *word |= 1 << (cpu % bits);
+            }
+        }
+        Mask(words)
+    }
+
+    /// The CPUs `pid` may run on; `None` when it is gone.
+    pub fn allowed(pid: i32) -> Option<Self> {
+        let mut words = [0; Self::WORDS];
+        // SAFETY: `words` is a writable buffer of exactly the size passed, and
+        // cpu_set_t is an array of c_ulong, so it is aligned for one.
+        let rc = unsafe {
+            libc::sched_getaffinity(
+                pid,
+                std::mem::size_of::<libc::cpu_set_t>(),
+                words.as_mut_ptr().cast::<libc::cpu_set_t>(),
+            )
+        };
+        (rc == 0).then_some(Mask(words))
+    }
+
+    /// Whether every CPU of this mask is in `other`.
+    pub fn within(&self, other: &Mask) -> bool {
+        self.0.iter().zip(&other.0).all(|(a, b)| a & !b == 0)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -257,5 +300,15 @@ mod tests {
             core_groups(6, &[0, 1, 2, 3], |cpu| Some(vec![cpu & !1, cpu | 1])),
             vec![vec![0, 1, 4, 5], vec![2, 3]]
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_mask_is_within_another_that_has_all_its_cpus() {
+        let held = Mask::of(&[1, 2, 70]);
+        assert!(Mask::of(&[2, 70]).within(&held));
+        assert!(held.within(&held));
+        assert!(!Mask::of(&[2, 3]).within(&held));
+        assert!(!Mask::of(&[71]).within(&held));
     }
 }

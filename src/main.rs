@@ -41,6 +41,8 @@ mod cpus;
 mod holder;
 mod pool;
 #[cfg(target_os = "linux")]
+mod proc;
+#[cfg(target_os = "linux")]
 mod status;
 
 /// Run a command while holding an OS-managed file lock, or lock an inherited
@@ -159,8 +161,8 @@ struct Opts {
     #[arg(long, requires = "status")]
     json: bool,
 
-    /// With --status: a holder up at least this many seconds whose process
-    /// tree uses no CPU over the sample is flagged idle.
+    /// With --status: a holder up at least this many seconds whose processes
+    /// use no CPU over the sample is flagged idle.
     #[arg(
         long,
         value_name = "SECONDS",

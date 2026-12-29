@@ -4,7 +4,8 @@
 //! - a wrap-mode holder is the `flock` process; a descriptor-mode holder is
 //!   the caller whose descriptors carry the locks, not the `flock` that took them;
 //! - a holder that sleeps past `--idle-after` is flagged and the exit code says
-//!   so, and one burning CPU is not;
+//!   so, and one burning CPU is not, nor one whose slots' CPUs run the work of
+//!   a process outside its tree;
 //! - a reader short of tokens is reported as allocating, with what it has and
 //!   wants, and readers queued behind it as waiting on `.alloc`;
 //! - a plain exclusive holder holds the whole pool, and `--status` answers
@@ -160,9 +161,11 @@ sleep 30"#,
 fn a_holder_idle_past_idle_after_is_flagged_and_sets_the_exit_code() {
     let dir = TempDir::new().unwrap();
     let lock = dir.child("lock");
+    // The whole pool: a holder of slots is also credited with whatever the rest
+    // of the machine, other tests included, runs confined to those CPUs.
     let holder = Bg::flock(
         lock.path(),
-        &["--tokens", "1", "--pool", "4"],
+        &["--tokens", "4", "--pool", "4"],
         &["sleep", "30"],
     );
     status_when(lock.path(), |r| held_by(r, holder.pid()));
@@ -183,7 +186,7 @@ fn a_holder_idle_past_idle_after_is_flagged_and_sets_the_exit_code() {
         .unwrap();
     let text = String::from_utf8(text.stdout).unwrap();
     check!(
-        text.contains(&format!("pid {}  1 tokens", holder.pid())),
+        text.contains(&format!("pid {}  the whole pool", holder.pid())),
         "{text}"
     );
     check!(text.contains("IDLE"), "{text}");
@@ -206,6 +209,30 @@ fn a_holder_using_cpu_is_not_flagged() {
     check!(h["idle"] == false);
     // The spinning shell is the holder's child: its tree's CPU counts.
     check!(h["cpu_share"].as_f64().unwrap() > 0.5, "{h}");
+}
+
+#[test]
+fn a_holder_is_credited_with_work_confined_to_its_cpus_outside_its_tree() {
+    let dir = TempDir::new().unwrap();
+    let lock = dir.child("lock");
+    let holder = Bg::flock(
+        lock.path(),
+        &["--tokens", "1", "--pool", "4"],
+        &["sleep", "30"],
+    );
+    status_when(lock.path(), |r| held_by(r, holder.pid()));
+
+    // Slot 0 is the first online CPU; the spinner is this test's child, not the holder's.
+    let online = std::fs::read_to_string("/sys/devices/system/cpu/online").unwrap();
+    let first = online.split(['-', ',', '\n']).next().unwrap();
+    let mut spin = ProcCommand::new("taskset");
+    spin.args(["-c", first, "sh", "-c", "while :; do :; done"]);
+    let _spinner = Bg::spawn(spin);
+    thread::sleep(Duration::from_millis(200));
+
+    let (code, report) = status(lock.path(), &["--sample", "0.5", "--idle-after", "0"]);
+    check!(code == 0, "{report:#}");
+    check!(holders(&report)[0]["idle"] == false, "{report:#}");
 }
 
 #[test]

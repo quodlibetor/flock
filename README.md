@@ -301,7 +301,7 @@ so the readers queued behind it wait too.
 | `-v`, `--verbose` | Log lock waiting/acquisition to stderr. |
 | `--status` | Linux: report the token pool on `<lockfile>` instead of locking anything (see below). Takes no command. |
 | `--json` | With `--status`: print JSON instead of text. |
-| `--idle-after <SECONDS>` | With `--status`: a holder up at least this long whose process tree uses no CPU over the sample is flagged idle (default `900`). |
+| `--idle-after <SECONDS>` | With `--status`: a holder up at least this long whose processes use no CPU over the sample is flagged idle (default `900`). |
 | `--sample <SECONDS>` | With `--status`: how long to watch holders' CPU use (default `2`); `0` skips the sample and the idle check. |
 
 ### Exit codes
@@ -333,7 +333,7 @@ flock --status /tmp/ci.lock
 pool /tmp/ci.lock: 64 slots, 64 held, 0 free
 
 holding:
-  pid 1460518  44 tokens  up 6h04m  cpu 0.0% over 2.0s  IDLE: up over 15m00s and its process tree is using no CPU
+  pid 1460518  44 tokens  up 6h04m  cpu 0.0% over 2.0s  IDLE: up over 15m00s and its processes are using no CPU
       cwd /home/me/src/app
       cmd python3 tools/run_tests.py nextest
 
@@ -355,15 +355,17 @@ answers while the pool is wedged. It reports:
   process that owns the locked descriptors, found through
   `/proc/<pid>/fdinfo`: in descriptor mode that is the caller (the `flock` that
   took the locks has exited), and a caller and the processes sharing its
-  descriptors count once, as their highest member. Its age, its process tree's
-  CPU use over `--sample` seconds, its cwd and its command line.
+  descriptors count once, as their highest member. Its age, its CPU use over
+  `--sample` seconds, its cwd and its command line. Its CPU use is that of its
+  process tree and of every process confined to its slots' CPUs, so a detached
+  process holding a `--cpus` run's tokens is credited with that run's work.
 - **allocating** — the reader holding the allocator: the tokens it has and the
   tokens it wants.
 - **waiting** — each process blocked on one of the pool's locks, with what it
   wants and its parent.
 - the `<lockfile>.holder` sidecar, as a hint.
 
-A holder up at least `--idle-after` seconds (default 900) whose process tree
+A holder up at least `--idle-after` seconds (default 900) whose processes
 used under 2% of one CPU over the sample is flagged `IDLE`, and `--status`
 exits `3`, so a script waiting on the pool can name the stall instead of
 waiting on it. The process's age stands in for how long it has held its
