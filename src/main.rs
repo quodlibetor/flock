@@ -49,6 +49,8 @@ mod proc;
 mod status;
 #[cfg(target_os = "linux")]
 mod usage;
+#[cfg(target_os = "linux")]
+mod watch;
 
 /// Run a command while holding an OS-managed file lock, or lock an inherited
 /// file descriptor.
@@ -64,6 +66,8 @@ mod usage;
 /// `flock -u <fd>` releases it.
 #[derive(Debug, Parser)]
 #[command(name = "flock", version, verbatim_doc_comment)]
+// What the weight check can judge: a command confined here, or a watched holder.
+#[command(group = clap::ArgGroup::new("judged").args(["cpus", "watch"]))]
 struct Opts {
     /// Fail immediately (exit with the conflict code) if the lock is held,
     /// rather than waiting.
@@ -130,31 +134,26 @@ struct Opts {
     cores: bool,
 
     /// With `--cpus`, wrap mode: don't warn when the command needed far fewer
-    /// CPUs than it held. For a weight that stands for something other than
-    /// CPU, such as memory.
+    /// CPUs than it held, or kept waiting for more. For a weight that stands
+    /// for something other than CPU, such as memory.
     #[arg(long, requires = "cpus")]
     no_usage_warning: bool,
 
-    /// With `--cpus`, wrap mode: warn about unneeded tokens only when they were
-    /// held at least this many seconds.
+    /// With `--cpus` in wrap mode, or `--watch`: warn about the weight only when
+    /// the tokens were held at least this many seconds.
     #[arg(
         long,
         value_name = "SECONDS",
         default_value_t = 30.0,
-        requires = "cpus"
+        requires = "judged"
     )]
     usage_warning_after: f64,
 
-    /// Where the usage warning reads each CPU's busy time. For tests: a file
-    /// that never changes is a machine that is never crowded.
-    #[arg(
-        long,
-        value_name = "PATH",
-        default_value = "/proc/stat",
-        requires = "cpus",
-        hide = true
-    )]
-    usage_cpu_times: PathBuf,
+    /// For tests: judge the weight on a machine nobody else uses, whose
+    /// `/proc/stat` is this file. Real processes confined to the same CPUs are
+    /// not counted, and a file that never changes is a machine never crowded.
+    #[arg(long, value_name = "PATH", requires = "judged", hide = true)]
+    usage_cpu_times: Option<PathBuf>,
 
     /// Exit code to use when `-n`/`-w` cannot acquire the lock.
     #[arg(
@@ -174,6 +173,23 @@ struct Opts {
     /// `flock -u <fd>`.
     #[arg(short = 'u', long)]
     unlock: bool,
+
+    /// Watch a descriptor-mode holder instead of locking anything: <target> is
+    /// its pid, and CPUS the list `--cpus` printed for it. Warns on stderr, as
+    /// wrap mode does by itself, when the holder needed far fewer CPUs than
+    /// those or kept waiting for more. Stops when its stdin ends or the holder
+    /// exits, so give it a pipe and close that on release. Linux only.
+    #[arg(
+        long,
+        value_name = "CPUS",
+        conflicts_with_all = [
+            "nonblock", "timeout", "shared", "exclusive", "tokens", "pool",
+            "lock_fd", "slot_fds", "cores", "no_usage_warning", "unlock",
+            "verbose", "conflict_exit_code", "status", "json", "idle_after",
+            "sample",
+        ]
+    )]
+    watch: Option<String>,
 
     /// Report the token pool on <lockfile> instead of locking anything: who
     /// holds its tokens, who is allocating, who waits, and whether a holder
@@ -260,6 +276,12 @@ fn run(opts: Opts) -> Result<i32> {
         }
         return run_status(&opts);
     }
+    if let Some(cpus) = &opts.watch {
+        if !opts.command.is_empty() {
+            bail!("--watch takes the holder's pid and no command");
+        }
+        return run_watch(&opts, cpus);
+    }
     // Disambiguation matches util-linux: a bare integer with no command is a
     // descriptor to lock; anything with a trailing command is wrap mode (so a
     // file literally named "9" is lockable as `flock 9 <command>`).
@@ -307,6 +329,31 @@ fn run_status(opts: &Opts) -> Result<i32> {
 #[cfg(not(target_os = "linux"))]
 fn run_status(_opts: &Opts) -> Result<i32> {
     bail!("--status reads /proc and is only supported on Linux");
+}
+
+#[cfg(target_os = "linux")]
+fn run_watch(opts: &Opts, cpus: &str) -> Result<i32> {
+    watch::run(watch::Options {
+        pid: opts
+            .target
+            .parse()
+            .with_context(|| format!("--watch takes the holder's pid; got {:?}", opts.target))?,
+        cpus: cpus::parse_list(cpus).context("parsing --watch's CPUs")?,
+        label: opts.label.clone(),
+        warn_after: usage_warning_after(opts)?,
+        cpu_times: opts.usage_cpu_times.clone(),
+    })?;
+    Ok(0)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn run_watch(_opts: &Opts, _cpus: &str) -> Result<i32> {
+    bail!("--watch reads /proc and is only supported on Linux");
+}
+
+fn usage_warning_after(opts: &Opts) -> Result<Duration> {
+    Duration::try_from_secs_f64(opts.usage_warning_after)
+        .map_err(|_| anyhow::anyhow!("--usage-warning-after must be a number of seconds"))
 }
 
 /// Wrap mode: hold a lock on `<lockfile>` for the child command's lifetime.
@@ -373,8 +420,7 @@ fn run_wrap_weighted(
     if opts.cpus {
         cpus::online()?; // refuse up front, before taking anything, where --cpus cannot work
     }
-    let usage_warning_after = Duration::try_from_secs_f64(opts.usage_warning_after)
-        .map_err(|_| anyhow::anyhow!("--usage-warning-after must be a number of seconds"))?;
+    let usage_warning_after = usage_warning_after(opts)?;
 
     let started = Instant::now();
     let blocking = pool::Blocking::from_opts(opts.nonblock, opts.timeout);
@@ -444,8 +490,9 @@ fn run_wrap_weighted(
 }
 
 /// Run the child, and warn on stderr if it needed far fewer CPUs than the ones
-/// it was confined to. A command that was not confined is not judged: its
-/// tokens count something else, or it has the whole box.
+/// it was confined to, or kept waiting for more. A command that was not
+/// confined is not judged: its tokens count something else, or it has the whole
+/// box.
 #[cfg(target_os = "linux")]
 fn run_watched(
     opts: &Opts,
@@ -455,7 +502,8 @@ fn run_watched(
     let monitor = confined_to
         .filter(|_| !opts.no_usage_warning)
         .and_then(|(mine, online)| {
-            usage::Monitor::start(mine, &online, opts.usage_cpu_times.clone())
+            let root = std::process::id().cast_signed();
+            usage::Monitor::start(root, mine, &online, opts.usage_cpu_times.clone())
         });
     let code = run_child(opts);
     if let Some(warning) = monitor.and_then(|m| m.finish(warn_after, opts.label.as_deref())) {

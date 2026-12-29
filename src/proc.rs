@@ -9,6 +9,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
+use std::time::Duration;
 
 use crate::cpus;
 
@@ -119,6 +120,47 @@ fn tree(root: i32, procs: &Procs) -> BTreeSet<i32> {
     tree
 }
 
+/// How long each thread has been runnable without a CPU to run on, since it
+/// started, by thread id.
+pub type Delays = HashMap<i32, Duration>;
+
+/// The run delays of every thread of `pids`. Empty on a kernel that does not
+/// account for them.
+pub fn read_delays(pids: &BTreeSet<i32>) -> Delays {
+    let mut delays = Delays::new();
+    for pid in pids {
+        let Ok(threads) = fs::read_dir(format!("/proc/{pid}/task")) else {
+            continue; // it has exited
+        };
+        delays.extend(threads.flatten().filter_map(|thread| {
+            let tid = thread.file_name().to_str()?.parse().ok()?;
+            let schedstat = fs::read_to_string(thread.path().join("schedstat")).ok()?;
+            Some((tid, parse_delay(&schedstat)?))
+        }));
+    }
+    delays
+}
+
+/// `schedstat` is time run, time waited to run (both ns), and turns run.
+fn parse_delay(schedstat: &str) -> Option<Duration> {
+    let ns = schedstat.split_whitespace().nth(1)?.parse().ok()?;
+    Some(Duration::from_nanos(ns))
+}
+
+/// How long the threads living at the end of `elapsed` waited for a CPU during
+/// it, summed. A thread that ended in between is missed, so this can be short
+/// of the truth. No thread counts more than `elapsed`, whatever a reused id or
+/// a newcomer's past would say.
+pub fn waited_between(before: &Delays, after: &Delays, elapsed: Duration) -> Duration {
+    after
+        .iter()
+        .map(|(tid, now)| {
+            let was = before.get(tid).copied().unwrap_or_default();
+            now.saturating_sub(was).min(elapsed)
+        })
+        .sum()
+}
+
 /// CPU ticks a group used between two snapshots, given its members at each.
 ///
 /// A member counts its growth since `before`, or everything if it started
@@ -212,6 +254,25 @@ mod tests {
         let before = procs(&[(10, 1, 5, 0, 0), (11, 10, 700, 0, 1)]);
         let after = procs(&[(10, 1, 5, 700, 0), (11, 10, 9, 0, 8)]);
         assert_eq!(spent(&before, &after), 9);
+    }
+
+    #[test]
+    fn waiting_is_each_living_threads_growth_and_never_more_than_the_interval() {
+        let ms = Duration::from_millis;
+        let before = Delays::from([(1, ms(500)), (2, ms(9000)), (3, ms(40))]);
+        // 1 waited 200, 2's id was reused, 3 ended, 4 is new, 5 has a past.
+        let after = Delays::from([(1, ms(700)), (2, ms(5)), (4, ms(30)), (5, ms(60_000))]);
+        let waited = waited_between(&before, &after, ms(1000));
+        assert_eq!(waited, ms(200 + 30 + 1000));
+    }
+
+    #[test]
+    fn a_threads_delay_is_the_second_number_of_its_schedstat() {
+        assert_eq!(
+            parse_delay("4094 2500 3\n"),
+            Some(Duration::from_nanos(2500))
+        );
+        assert_eq!(parse_delay(""), None);
     }
 
     #[test]

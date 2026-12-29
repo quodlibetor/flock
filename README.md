@@ -316,7 +316,51 @@ busy, whoever kept them so, counts as needing all of them, so a run crowded out
 by processes outside the pool is not blamed for it. The warning changes neither
 the locking nor the exit code. `--no-usage-warning` turns it off, for a weight
 that stands for something else, such as memory. A full-pool writer is never
-judged, and neither is a holder in descriptor mode, where `flock` has exited.
+judged.
+
+#### A run that kept stalling (Linux)
+
+The same samples show a run that had too few CPUs. The kernel counts how long
+each thread was ready to run and had no CPU to run on. `flock` warns when, in at
+least half the samples, the run's threads spent longer waiting like that than
+running, and the message depends on who had the CPUs meanwhile:
+
+```text
+flock: warning: E2E kept stalling: in 71 of 90 samples its threads waited for a CPU longer than they ran; it had work for about 31.0 CPUs and held 12: give it more --tokens, or fewer workers
+flock: warning: E2E kept stalling: in 71 of 90 samples its threads waited for a CPU longer than they ran; processes outside its tokens used about 5.1 of the 12 CPUs it held
+```
+
+The second is not a weight to change: something runs on the machine without
+taking tokens. A third form, for CPUs that were less than 90% busy, points at a cgroup
+CPU quota or an affinity narrower than the tokens. A run that merely fills its
+CPUs is well weighed and hears nothing. Threads that live for less than a second
+or so are partly missed, so a run made of very short processes can stall
+unnoticed. `--usage-warning-after` and `--no-usage-warning` apply here too, and a
+run that stalled is never also told that it held too much.
+
+#### Both warnings in descriptor mode: `--watch` (Linux)
+
+In descriptor mode `flock` has exited before the work starts, so the holder
+starts a watcher itself, with the CPUs `--cpus` printed and its own pid:
+
+```bash
+exec {watch}> >(exec flock --watch "$cpus" --label E2E $$)
+make test {watch}>&- & job=$!   # the work, without the watcher's pipe
+wait "$job"                     # not a bare `wait`
+exec {watch}>&-                 # release: the watcher gives its verdict and exits
+```
+
+A bare `wait` in bash can wait for the watcher too, which is waiting for you: name
+the jobs. And a child that inherits the pipe and outlives the release puts the
+verdict off until it or the holder ends, so close the pipe for it as above.
+
+The watcher stops when its stdin ends or the holder exits, so it needs a pipe
+(with `</dev/null` it stops at once). It closes every lock descriptor it
+inherits, so it cannot keep the tokens held. It counts the holder's process tree
+and every process confined to those CPUs. It exits `0` whatever its
+verdict, and `125` if it can't watch: the holder is gone, or the kernel is older
+than 5.9. A full-pool writer gets no CPUs from `--cpus`, so start no watcher for
+it.
 
 ### Options
 
@@ -332,8 +376,9 @@ judged, and neither is a holder in descriptor mode, where `flock` has exited.
 | `--slot-fds <SPEC>` | Descriptor-mode weighted reader (`K < N`): the caller's inherited fds on the `N` slot files, in slot order — an inclusive range `FIRST-LAST` or a comma list. Requires `--lock-fd`. |
 | `--cpus` | Weighted mode, Linux: confine a reader to the CPUs of its slots (slot `i` is the `i`-th online CPU); descriptor mode prints them on a second stdout line instead. Requires `--tokens`. |
 | `--cores` | With `--cpus`: a reader takes whole physical cores, every slot whose CPU shares a core with one it holds; `--tokens` rounds up to whole cores. Requires `--cpus`. |
-| `--no-usage-warning` | With `--cpus`, wrap mode: don't warn when the command needed far fewer CPUs than it held. |
-| `--usage-warning-after <SECONDS>` | With `--cpus`, wrap mode: warn only when the tokens were held at least this long (default `30`). |
+| `--no-usage-warning` | With `--cpus`, wrap mode: don't warn when the command needed far fewer CPUs than it held, or kept waiting for more. |
+| `--usage-warning-after <SECONDS>` | With `--cpus` in wrap mode, or `--watch`: warn only when the tokens were held at least this long (default `30`). |
+| `--watch <CPUS>` | Linux: warn about the weight of a descriptor-mode holder, whose pid is the target, instead of locking anything (see above). Takes no command. |
 | `-E`, `--conflict-exit-code <N>` | Exit code to use when `-n`/`-w` cannot acquire the lock (default `1`, matching util-linux). |
 | `-u`, `--unlock` | Descriptor mode only: release the lock held on `<fd>` (`flock -u <fd>`). |
 | `--label <TEXT>` | Record a human-readable label in the holder sidecar so a waiter can report who holds the lock (wrap mode). |
