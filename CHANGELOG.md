@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.0.9](https://github.com/quodlibetor/flock/compare/v0.0.8...v0.0.9) - 2026-12-29
+
+### 🚀 Features
+
+- warn when a --cpus run needed far fewer CPUs than it held by [@quodlibetor](https://github.com/quodlibetor) in [f13e1b1](https://github.com/quodlibetor/flock/commit/f13e1b171e8e059b264fc66974d717051a2e6a0e)
+- small requests run ahead of a large one they cannot delay by [@quodlibetor](https://github.com/quodlibetor) in [8ab62cf](https://github.com/quodlibetor/flock/commit/8ab62cf87e84e20e6fab2e49a3bacdba16425543)
+
+### 🐛 Bug Fixes
+
+- --status measures a holder's CPU use correctly by [@quodlibetor](https://github.com/quodlibetor) in [acf093c](https://github.com/quodlibetor/flock/commit/acf093c45dffdbf002d74e7101824d1a3a9afc22)
+
 ## [0.0.8](https://github.com/quodlibetor/flock/compare/v0.0.7...v0.0.8) - 2026-12-19
 
 ### 🚀 Features
