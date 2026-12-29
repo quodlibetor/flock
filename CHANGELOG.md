@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.0.10](https://github.com/quodlibetor/flock/compare/v0.0.9...v0.0.10) - 2026-12-29
+
+### 🚀 Features
+
+- warn when a run kept waiting for CPUs, and judge descriptor-mode holders by [@quodlibetor](https://github.com/quodlibetor) in [ec2135d](https://github.com/quodlibetor/flock/commit/ec2135d74722187432f76d449bba081f19ab6c73)
+
 ## [0.0.9](https://github.com/quodlibetor/flock/compare/v0.0.8...v0.0.9) - 2026-12-29
 
 ### 🚀 Features
