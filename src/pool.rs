@@ -26,9 +26,10 @@
 //! - **`<lockfile>.alloc`** — an internal *allocator* mutex held while a
 //!   reader hunts for its `K` free slots, waiting included, so slot allocation
 //!   is atomic and two readers can never deadlock each grabbing a disjoint
-//!   partial set. Waiting readers are therefore served one at a time: one that
-//!   needs many tokens keeps a smaller one behind it waiting, even when the
-//!   smaller one would fit.
+//!   partial set. Waiting readers are therefore served one at a time, except
+//!   for the ones the reader at the head can let past without being delayed:
+//! - **`<lockfile>.backfill`** — the head's offer of the slots it can spare, and
+//!   the lock that guards it. See [`crate::backfill`].
 //! - **`<lockfile>.slots/NN`** — the pool itself: `N` slot files, each an
 //!   exclusive `flock`. A `K`-token reader holds `K` distinct slot fds for its
 //!   run; the count of taken slots *is* the pool's occupancy. The slots come in
@@ -60,11 +61,13 @@
 
 use std::fs::File;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 
+use crate::backfill::{self, Offer};
 use crate::{blocking_lock, lock_with_timeout, open_lockfile, try_lock};
 
 /// How long a reader that is short of tokens waits between sweeps of the pool.
@@ -89,6 +92,18 @@ impl Blocking {
             Blocking::Until(Instant::now() + Duration::from_secs_f64(secs.max(0.0)))
         } else {
             Blocking::Forever
+        }
+    }
+
+    /// How long to sleep before the next poll; `None` to give up.
+    fn pause(self) -> Option<Duration> {
+        match self {
+            Blocking::Nonblock => None,
+            Blocking::Forever => Some(SWEEP_INTERVAL),
+            Blocking::Until(deadline) => {
+                let left = deadline.saturating_duration_since(Instant::now());
+                (!left.is_zero()).then(|| left.min(SWEEP_INTERVAL))
+            }
         }
     }
 }
@@ -217,11 +232,6 @@ pub fn acquire(
     }
     drop(intent); // entry gate is pass-through for readers
 
-    let alloc = open_lockfile(&sibling(lockfile, ".alloc")).context("opening allocator lock")?;
-    if !lock(&alloc, false, blocking)? {
-        return Ok(None);
-    }
-
     let slots_dir = sibling(lockfile, ".slots");
     std::fs::create_dir_all(&slots_dir)
         .with_context(|| format!("creating slots dir {}", slots_dir.display()))?;
@@ -232,11 +242,11 @@ pub fn acquire(
         .collect::<Result<_>>()?;
     let refs: Vec<&File> = slot_files.iter().collect();
     // A returned `None` releases everything by dropping `slot_files`/`main_file`.
-    let Some(indices) = allocate_indices(&refs, &slots.groups, tokens, blocking)? else {
+    let Some(indices) = take_slots(lockfile, &refs, &slots.groups, tokens, blocking, verbose)?
+    else {
         return Ok(None);
     };
     drop(refs);
-    drop(alloc);
 
     let mut guards = Vec::with_capacity(indices.len() + 1);
     guards.push(main_file);
@@ -395,11 +405,6 @@ pub fn acquire_fd(
     // fallible step so an `Err` from the `?`s below still releases it.
     let mut guard = BorrowedLockGuard::new(vec![main_fd]);
 
-    let alloc = open_lockfile(&sibling(lockfile, ".alloc")).context("opening allocator lock")?;
-    if !lock(&alloc, false, blocking)? {
-        return Ok(None);
-    }
-
     // SAFETY: each `slot_fds` entry is an inherited descriptor on a slot file.
     // ManuallyDrop keeps us from closing the caller's fds; the K locks we take
     // ride the caller's OFDs past our exit.
@@ -408,14 +413,14 @@ pub fn acquire_fd(
         .map(|&fd| ManuallyDrop::new(unsafe { File::from_raw_fd(fd) }))
         .collect();
     // Extend guard coverage to the slots before we may lock any of them, so an
-    // `Err` or `None` from `allocate_indices` releases the swept slots too.
+    // `Err` or `None` from `take_slots` releases the swept slots too.
     guard.cover(slot_fds);
     let refs: Vec<&File> = slot_files.iter().map(|f| &**f).collect();
-    let Some(indices) = allocate_indices(&refs, &slots.groups, tokens, blocking)? else {
+    let Some(indices) = take_slots(lockfile, &refs, &slots.groups, tokens, blocking, verbose)?
+    else {
         return Ok(None);
     };
 
-    drop(alloc);
     guard.disarm();
     Ok(Some(indices))
 }
@@ -433,21 +438,161 @@ pub fn acquire_fd(
     anyhow::bail!("descriptor lock mode is only supported on unix");
 }
 
+/// A reader's slots, `tokens` rounded up to whole `groups`: at the head of the
+/// queue, or ahead of it out of what the head can spare ([`crate::backfill`]).
+/// Returns the indices locked, with those locks held on the passed `File`s.
+/// Shared by wrap ([`acquire`]) and descriptor ([`acquire_fd`]) mode: every slot
+/// lock here is a non-blocking attempt, so it is safe on the caller's borrowed
+/// fds as well as on owned ones. On a `None` return partial locks may stay held
+/// on the passed `File`s; the caller releases them (wrap by dropping the owned
+/// `File`s, descriptor by unlocking).
+fn take_slots(
+    lockfile: &Path,
+    slots: &[&File],
+    groups: &[Vec<usize>],
+    tokens: usize,
+    blocking: Blocking,
+    verbose: bool,
+) -> Result<Option<Vec<usize>>> {
+    let alloc_path = sibling(lockfile, ".alloc");
+    let alloc = open_lockfile(&alloc_path).context("opening allocator lock")?;
+    let queue = open_lockfile(&alloc_path).context("opening allocator lock")?;
+    let offers =
+        open_lockfile(&sibling(lockfile, ".backfill")).context("opening backfill offer")?;
+    let entry = enter(queue, blocking, || {
+        take_offered(&offers, &alloc, slots, groups, tokens)
+    })?;
+    match entry {
+        Entry::Head(_alloc) => allocate_indices(slots, groups, tokens, blocking, &offers),
+        Entry::Ahead(indices) => {
+            if verbose {
+                eprintln!("flock: let in ahead of a larger request, which this cannot delay");
+            }
+            Ok(Some(indices))
+        }
+        Entry::Refused => Ok(None),
+    }
+}
+
+/// How a reader got past the queue for the allocator.
+enum Entry {
+    /// It is the head: this is the allocator, locked.
+    Head(File),
+    /// It took these slots, which the head offered.
+    Ahead(Vec<usize>),
+    /// `-n`/`-w` ran out.
+    Refused,
+}
+
+/// Queue for the allocator, trying `ahead` every [`SWEEP_INTERVAL`] meanwhile.
+///
+/// A helper thread blocks on the lock, which keeps this reader's place in the
+/// kernel's queue as polling would not. One let in ahead leaves that thread in
+/// line: its turn comes to nothing, since the lock is dropped as soon as it is
+/// taken. `alloc` is our own open file, so it can outlive this call.
+fn enter(
+    alloc: File,
+    blocking: Blocking,
+    mut ahead: impl FnMut() -> Result<Option<Vec<usize>>>,
+) -> Result<Entry> {
+    if try_lock(&alloc, false)? {
+        return Ok(Entry::Head(alloc));
+    }
+    if let Some(indices) = ahead()? {
+        return Ok(Entry::Ahead(indices));
+    }
+    if matches!(blocking, Blocking::Nonblock) {
+        return Ok(Entry::Refused);
+    }
+    let (tx, rx) = mpsc::channel();
+    thread::Builder::new()
+        .name("flock-queue".into())
+        .spawn(move || {
+            // Unreceived, the file is dropped, and the lock with it.
+            let _ = tx.send(blocking_lock(&alloc, false).map(|()| alloc));
+        })
+        .context("spawning allocator wait thread")?;
+    loop {
+        let Some(pause) = blocking.pause() else {
+            return Ok(Entry::Refused);
+        };
+        match rx.recv_timeout(pause) {
+            Ok(locked) => return Ok(Entry::Head(locked?)),
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => bail!("the allocator wait thread died"),
+        }
+        if let Some(indices) = ahead()? {
+            return Ok(Entry::Ahead(indices));
+        }
+    }
+}
+
+/// Take `tokens` out of the slots the head of the queue offers, if it offers
+/// enough of them in whole `groups`; all or nothing.
+fn take_offered(
+    offers: &File,
+    alloc: &File,
+    slots: &[&File],
+    groups: &[Vec<usize>],
+    tokens: usize,
+) -> Result<Option<Vec<usize>>> {
+    // Unlocked, so perhaps torn or out of date: only to stay out of the way
+    // when there is nothing to take.
+    if Offer::read(offers).is_none_or(|offer| offer.slots.len() < tokens) {
+        return Ok(None);
+    }
+    if !try_lock(offers, false)? {
+        return Ok(None);
+    }
+    let taken = take_offered_locked(offers, alloc, slots, groups, tokens);
+    offers.unlock()?;
+    taken
+}
+
+fn take_offered_locked(
+    offers: &File,
+    alloc: &File,
+    slots: &[&File],
+    groups: &[Vec<usize>],
+    tokens: usize,
+) -> Result<Option<Vec<usize>>> {
+    let Some(offer) = Offer::read(offers) else {
+        return Ok(None);
+    };
+    // Only the head's word counts, and only while it is the head.
+    let head = backfill::owners(&[alloc]).and_then(|owners| owners[0]);
+    if head != Some(offer.pid) {
+        return Ok(None);
+    }
+    let mut taken: Vec<usize> = Vec::with_capacity(tokens);
+    for group in groups {
+        if taken.len() >= tokens {
+            break;
+        }
+        if group.iter().all(|i| offer.slots.contains(i)) && try_lock_group(slots, group)? {
+            taken.extend(group);
+        }
+    }
+    if taken.len() < tokens {
+        for &i in &taken {
+            slots[i].unlock()?;
+        }
+        return Ok(None);
+    }
+    taken.sort_unstable();
+    Ok(Some(taken))
+}
+
 /// Grab at least `tokens` distinct free slots out of `slots` (length `pool`) in
 /// whole `groups` (which partition the pool), holding the allocator lock: a
-/// group is taken only when every slot of it is free, so the count is `tokens`
-/// rounded up to whole groups. Returns the indices locked, with those locks held on the
-/// passed `File`s. Shared by wrap ([`acquire`]) and descriptor ([`acquire_fd`])
-/// mode: every slot lock here is a non-blocking attempt, so it is safe on the
-/// caller's borrowed fds as well as on owned ones. On a `None` return the
-/// partial locks stay held on the passed `File`s; the caller releases them (wrap
-/// by dropping the owned `File`s, descriptor by unlocking).
+/// group is taken only when every slot of it is free.
 ///
 /// Greedy: sweep the whole pool for whatever is free, and if that isn't enough,
 /// sleep [`SWEEP_INTERVAL`] and sweep again, until `tokens` are held or the
-/// deadline passes. The caller holds the allocator lock throughout, so no other
-/// allocator can take a slot we were about to get, and two allocators can never
-/// deadlock each holding part of what the other needs.
+/// deadline passes. The caller holds the allocator lock throughout, so two
+/// allocators can never deadlock each holding part of what the other needs, and
+/// nobody takes a slot we were about to get but the ones we offer: those we can
+/// do without are left unlocked between sweeps for smaller requests.
 ///
 /// It polls because `flock(2)` cannot wait on "any one of these fds". Blocking
 /// on one chosen slot instead waits for *that* slot's holder, however long it
@@ -458,8 +603,15 @@ fn allocate_indices(
     groups: &[Vec<usize>],
     tokens: usize,
     blocking: Blocking,
+    offers: &File,
 ) -> Result<Option<Vec<usize>>> {
     let mut held: Vec<usize> = Vec::with_capacity(tokens);
+    // The groups offered, and what was free when they were.
+    let mut offered: Vec<Vec<usize>> = Vec::new();
+    let mut offered_of: Vec<usize> = Vec::new();
+    // The first sweep needs no lock on the offer: we have made none, and any
+    // other's died with its head.
+    let mut offers_locked = false;
     loop {
         for group in groups {
             if held.len() >= tokens {
@@ -476,18 +628,46 @@ fn allocate_indices(
             held.sort_unstable();
             return Ok(Some(held));
         }
-        let pause = match blocking {
-            Blocking::Nonblock => return Ok(None),
-            Blocking::Forever => SWEEP_INTERVAL,
-            Blocking::Until(deadline) => {
-                let now = Instant::now();
-                if now >= deadline {
-                    return Ok(None);
+        if matches!(blocking, Blocking::Nonblock) {
+            return Ok(None);
+        }
+        if !offers_locked {
+            offers_locked = try_lock(offers, false)?;
+        }
+        // Somebody is reading the offer: hold on to everything until next time.
+        if offers_locked {
+            held.sort_unstable();
+            if held != offered_of {
+                offered = backfill::owners(slots)
+                    .map(|owners| backfill::offer(groups, &held, tokens, &owners))
+                    .unwrap_or_default();
+                let offer = Offer {
+                    pid: std::process::id().cast_signed(),
+                    slots: offered.concat(),
+                };
+                // Unwritable (another user's file) only costs the backfilling.
+                if offer.write(offers).is_err() {
+                    offered.clear();
                 }
-                (deadline - now).min(SWEEP_INTERVAL)
+                offered_of.clone_from(&held);
             }
-        };
-        thread::sleep(pause);
+            for &i in offered.iter().flatten() {
+                slots[i].unlock()?;
+            }
+            held.retain(|i| !offered.iter().flatten().any(|o| o == i));
+            offers.unlock()?;
+        }
+        // Everything we can lock is ours to sweep again only under the lock.
+        loop {
+            let Some(pause) = blocking.pause() else {
+                return Ok(None);
+            };
+            thread::sleep(pause);
+            offers_locked = try_lock(offers, false)?;
+            if offers_locked {
+                break;
+            }
+        }
     }
 }
 
@@ -537,6 +717,10 @@ mod tests {
         (0..n).map(|i| open_slot(dir, i).unwrap()).collect()
     }
 
+    fn offers(dir: &assert_fs::TempDir) -> File {
+        open_lockfile(&dir.path().join("offers")).unwrap()
+    }
+
     #[test]
     fn a_group_is_taken_whole_or_not_at_all() {
         let dir = assert_fs::TempDir::new().unwrap();
@@ -547,7 +731,8 @@ mod tests {
         let refs: Vec<&File> = mine.iter().collect();
         let cores = Slots::cores(vec![vec![0, 1], vec![2, 3]]);
 
-        let got = allocate_indices(&refs, &cores.groups, 2, Blocking::Nonblock).unwrap();
+        let got =
+            allocate_indices(&refs, &cores.groups, 2, Blocking::Nonblock, &offers(&dir)).unwrap();
         assert_eq!(got, Some(vec![2, 3]), "the half-held core is skipped");
         assert!(
             try_lock(&other[0], false).unwrap(),
@@ -561,7 +746,8 @@ mod tests {
         let mine = slot_files(dir.path(), 4);
         let refs: Vec<&File> = mine.iter().collect();
         let cores = Slots::cores(vec![vec![0, 2], vec![1, 3]]);
-        let got = allocate_indices(&refs, &cores.groups, 3, Blocking::Nonblock).unwrap();
+        let got =
+            allocate_indices(&refs, &cores.groups, 3, Blocking::Nonblock, &offers(&dir)).unwrap();
         assert_eq!(got, Some(vec![0, 1, 2, 3]));
         assert_eq!(cores.pool(), 4);
     }
@@ -574,7 +760,8 @@ mod tests {
         assert!(try_lock(&other[0], false).unwrap());
         let refs: Vec<&File> = mine.iter().collect();
         let cores = Slots::cores(vec![vec![0, 1]]);
-        let got = allocate_indices(&refs, &cores.groups, 1, Blocking::Nonblock).unwrap();
+        let got =
+            allocate_indices(&refs, &cores.groups, 1, Blocking::Nonblock, &offers(&dir)).unwrap();
         assert_eq!(got, None);
     }
 }

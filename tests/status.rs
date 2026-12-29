@@ -239,13 +239,17 @@ fn a_holder_is_credited_with_work_confined_to_its_cpus_outside_its_tree() {
 fn a_reader_short_of_tokens_is_allocating_and_the_rest_wait_on_alloc() {
     let dir = TempDir::new().unwrap();
     let lock = dir.child("lock");
-    let holder = Bg::flock(
-        lock.path(),
-        &["--tokens", "3", "--pool", "4"],
-        &["sleep", "30"],
-    );
-    status_when(lock.path(), |r| held_by(r, holder.pid()));
-    let short = Bg::flock(lock.path(), &["--tokens", "2", "--pool", "4"], &["true"]);
+    // `short` fits exactly when the 2 end, so it can let nobody past.
+    let [_two, _one] = ["2", "1"].map(|tokens| {
+        let holder = Bg::flock(
+            lock.path(),
+            &["--tokens", tokens, "--pool", "4"],
+            &["sleep", "30"],
+        );
+        status_when(lock.path(), |r| held_by(r, holder.pid()));
+        holder
+    });
+    let short = Bg::flock(lock.path(), &["--tokens", "3", "--pool", "4"], &["true"]);
     // Queue the next reader only once `short` holds the allocator, or it may
     // get there first, take the free slot and finish.
     status_when(lock.path(), |r| r["allocating"]["pid"] == short.pid());
@@ -261,7 +265,7 @@ fn a_reader_short_of_tokens_is_allocating_and_the_rest_wait_on_alloc() {
     });
     let allocating = &report["allocating"];
     check!(allocating["has"] == 1);
-    check!(allocating["wants"] == 2);
+    check!(allocating["wants"] == 3);
     let waiter = report["waiters"]
         .as_array()
         .unwrap()
@@ -271,7 +275,7 @@ fn a_reader_short_of_tokens_is_allocating_and_the_rest_wait_on_alloc() {
     check!(waiter["on"] == ".alloc");
     check!(waiter["wants"] == 1);
     check!(
-        holders(&report).len() == 1,
+        holders(&report).len() == 2,
         "the allocating reader is not a holder"
     );
     check!(counts(&report) == (4, 4, 0));

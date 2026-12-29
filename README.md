@@ -129,20 +129,37 @@ descriptors open) — and never a bare `LOCK_EX` on the lockfile.
 
 Derived paths: weighted mode creates siblings of the lockfile —
 `<lockfile>.intent` (the writer-preference entry gate), `<lockfile>.alloc` (an
-internal slot-allocator mutex), and `<lockfile>.slots/NN` (the `N` slot
+internal slot-allocator mutex), `<lockfile>.backfill` (the slots a waiting reader
+can spare), and `<lockfile>.slots/NN` (the `N` slot
 files). Like the lockfile, they are created on demand and never unlinked.
 
 A reader that finds too few free slots holds what it found and re-checks the
 whole pool every 20 ms, taking slots as any holder releases them. It keeps the
-allocator mutex while it waits, so waiting readers are served one at a time: a
-reader that needs many tokens keeps a smaller one behind it waiting, even when
-the smaller one would fit.
+allocator mutex while it waits, so it is the head of the queue and the readers
+behind it wait their turn, except for those that cannot delay it.
 
-The same rule makes a stuck holder a stall for the whole pool. A holder that
+**Small requests run ahead when they cannot delay the head (Linux).** With a
+pool of 30, a holder of 24 and a request for 22 waiting, the 6 free slots are no
+use to that request: once the 24 end, it has 30 to choose from. So the head
+leaves them unlocked, and a request for up to 6 runs there at once. `flock`
+knows nobody's run time, so the head spares only the slots it can do without
+*whichever* holders finish first, in whatever order. When there are none (a pool
+of 30, holders of 20 and 4, a request for 26: it needs all 6 free slots when the
+20 end), everybody waits behind it.
+
+This is the backfilling of batch schedulers (EASY), with that rule in place of
+their declared run times. The guarantee is the head's alone: a request further
+back can be overtaken until it reaches the head, and is then never delayed
+again. A waiting full-pool writer needs every slot, so nobody passes it. The
+offer is made through `<lockfile>.backfill` and slots are attributed to holders
+through `/proc/locks`; where that shows nothing, and with an older `flock` at
+the head, the queue is served strictly in turn.
+
+A stuck holder is therefore a stall for the whole pool. A holder that
 stops making progress while it holds tokens (waiting on something outside the
 pool that never arrives) keeps them indefinitely; the next reader that needs
-some of them holds the allocator while it waits, and every reader behind it
-waits too, however few tokens each wants. Nothing in the pool can time such a
+some of them holds the allocator while it waits, and the readers behind it that
+it cannot let past wait too. Nothing in the pool can time such a
 holder out, because nothing in the pool can tell a stalled holder from a slow
 one. Name it with [`flock --status`](#pool-status---status-linux), then fix or
 stop it at its source.
@@ -279,7 +296,8 @@ without it take the lowest free slots, which on a machine that numbers one
 thread of every core before the second threads (CPU `i` and `i + cores`)
 leaves half-used cores that a `--cores` reader must wait past. A `--cores`
 reader waiting for whole cores holds the allocator like any waiting reader,
-so the readers queued behind it wait too.
+and lets others past only in whole cores, and only while no core is split
+between two holders.
 
 #### Tokens a run did not need (Linux)
 
@@ -358,7 +376,7 @@ holding:
       cwd /home/me/src/app
       cmd python3 tools/run_tests.py nextest
 
-allocating (one waiter at a time: everyone waiting on .alloc is behind it):
+allocating (the head of the queue: those waiting on .alloc run before it only in slots it can spare):
   pid 1712312  has 20 of 44 tokens  (flock pid 2108276)
       cwd /home/me/src/app-2
       cmd python3 tools/run_tests.py nextest

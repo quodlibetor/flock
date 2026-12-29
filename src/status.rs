@@ -34,7 +34,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::fs;
-use std::os::unix::fs::MetadataExt as _;
 use std::path::Path;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -42,6 +41,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
 
+use crate::locks::{FileKey, file_key, parse_line};
 use crate::proc::{Group, Proc, clock_ticks_per_sec, pids, read_procs, ticks_between};
 use crate::{cpus, holder};
 
@@ -81,67 +81,19 @@ impl PoolFile {
     }
 }
 
-/// A file as `/proc/locks` names it: device major, minor, and inode.
-type FileKey = (u32, u32, u64);
-
-/// One parsed `/proc/locks` (or fdinfo `lock:`) line.
-#[derive(Debug, PartialEq, Eq)]
-struct LockLine {
-    /// A `->` line: this pid is waiting for the lock, not holding it.
-    blocked: bool,
-    /// `flock(2)` rather than a POSIX/OFD record lock.
-    flock: bool,
-    write: bool,
-    /// The pid that took (or is waiting for) the lock.
-    pid: i32,
-    file: FileKey,
-}
-
-/// Parse a lock line: `N: [-> ]FLOCK  ADVISORY  WRITE <pid> <maj>:<min>:<ino> <start> <end>`,
-/// with any `lock:` prefix fdinfo puts on it. The device numbers are hex.
-fn parse_lock_line(line: &str) -> Option<LockLine> {
-    let line = line.strip_prefix("lock:").unwrap_or(line);
-    let mut words = line.split_whitespace();
-    words.next()?; // "N:"
-    let mut kind = words.next()?;
-    let blocked = kind == "->";
-    if blocked {
-        kind = words.next()?;
-    }
-    words.next()?; // ADVISORY / MANDATORY
-    let write = match words.next()? {
-        "WRITE" => true,
-        "READ" => false,
-        _ => return None,
-    };
-    let pid = words.next()?.parse().ok()?;
-    let mut dev = words.next()?.split(':');
-    let major = u32::from_str_radix(dev.next()?, 16).ok()?;
-    let minor = u32::from_str_radix(dev.next()?, 16).ok()?;
-    let ino = dev.next()?.parse().ok()?;
-    Some(LockLine {
-        blocked,
-        flock: kind == "FLOCK",
-        write,
-        pid,
-        file: (major, minor, ino),
-    })
-}
-
-fn file_key(path: &Path) -> Result<FileKey> {
+fn key_of(path: &Path) -> Result<FileKey> {
     let meta = fs::metadata(path).with_context(|| format!("reading {}", path.display()))?;
-    let dev = meta.dev();
-    Ok((libc::major(dev), libc::minor(dev), meta.ino()))
+    Ok(file_key(&meta))
 }
 
 /// The pool's files that exist, by key, and the pool's size (its slot files).
 fn pool_files(lockfile: &Path) -> Result<(HashMap<FileKey, PoolFile>, usize)> {
     let mut files = HashMap::new();
-    files.insert(file_key(lockfile)?, PoolFile::Main);
+    files.insert(key_of(lockfile)?, PoolFile::Main);
     let name = lockfile.file_name().unwrap_or_default().to_string_lossy();
     let sibling = |suffix: &str| lockfile.with_file_name(format!("{name}{suffix}"));
     for (suffix, which) in [(".intent", PoolFile::Intent), (".alloc", PoolFile::Alloc)] {
-        if let Ok(key) = file_key(&sibling(suffix)) {
+        if let Ok(key) = key_of(&sibling(suffix)) {
             files.insert(key, which);
         }
     }
@@ -151,7 +103,7 @@ fn pool_files(lockfile: &Path) -> Result<(HashMap<FileKey, PoolFile>, usize)> {
             let Some(index) = entry.file_name().to_str().and_then(|n| n.parse().ok()) else {
                 continue;
             };
-            if let Ok(key) = file_key(&entry.path()) {
+            if let Ok(key) = key_of(&entry.path()) {
                 files.insert(key, PoolFile::Slot(index));
                 pool += 1;
             }
@@ -211,7 +163,7 @@ fn held_locks(files: &HashMap<FileKey, PoolFile>) -> Vec<(i32, PoolFile, bool)> 
                 continue;
             };
             for line in info.lines().filter(|l| l.starts_with("lock:")) {
-                if let Some(lock) = parse_lock_line(line).filter(|l| l.flock && !l.blocked)
+                if let Some(lock) = parse_line(line).filter(|l| l.flock && !l.blocked)
                     && let Some(&which) = files.get(&lock.file)
                 {
                     held.push((pid, which, lock.write));
@@ -333,10 +285,14 @@ pub fn run(lockfile: &Path, opts: &Options) -> Result<i32> {
 
     let locks = fs::read_to_string("/proc/locks").context("reading /proc/locks")?;
     let mut waiters: BTreeMap<i32, (PoolFile, bool)> = BTreeMap::new();
-    for lock in locks.lines().filter_map(parse_lock_line) {
+    for lock in locks.lines().filter_map(parse_line) {
         if lock.blocked
             && lock.flock
             && let Some(&which) = files.get(&lock.file)
+            // A holder that was let in ahead of the head of the queue, still
+            // in line for the allocator it no longer needs (`pool::enter`).
+            && !(which == PoolFile::Alloc
+                && parties.get(&lock.pid).is_some_and(|p| !p.slots.is_empty()))
         {
             waiters.insert(lock.pid, (which, lock.write));
         }
@@ -529,7 +485,7 @@ fn render(r: &Report) -> String {
         let wants = a.wants.map_or("?".to_owned(), |w| w.to_string());
         let _ = writeln!(
             out,
-            "\nallocating (one waiter at a time: everyone waiting on .alloc is behind it):"
+            "\nallocating (the head of the queue: those waiting on .alloc run before it only in slots it can spare):"
         );
         let _ = writeln!(
             out,
@@ -559,37 +515,6 @@ fn render(r: &Report) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn parses_a_held_lock_with_hex_device_numbers() {
-        assert_eq!(
-            parse_lock_line("12: FLOCK  ADVISORY  WRITE 1054921 103:01:2684619905 0 EOF"),
-            Some(LockLine {
-                blocked: false,
-                flock: true,
-                write: true,
-                pid: 1054921,
-                file: (0x103, 0x01, 2684619905),
-            })
-        );
-    }
-
-    #[test]
-    fn parses_a_waiter_and_an_fdinfo_line() {
-        let waiter =
-            parse_lock_line("79: -> FLOCK  ADVISORY  READ 2258090 00:2f:58077819 0 EOF").unwrap();
-        assert!(waiter.blocked && !waiter.write);
-        assert_eq!(waiter.file, (0, 0x2f, 58077819));
-        let fdinfo = parse_lock_line("lock:\t1: FLOCK  ADVISORY  READ 7 00:2f:5 0 EOF").unwrap();
-        assert_eq!((fdinfo.pid, fdinfo.blocked), (7, false));
-    }
-
-    #[test]
-    fn posix_locks_are_not_flock() {
-        let posix =
-            parse_lock_line("1: POSIX  ADVISORY  READ 2567199 103:01:3960269612 128 128").unwrap();
-        assert!(!posix.flock);
-    }
 
     #[test]
     fn finds_the_tokens_argument_in_either_spelling() {
