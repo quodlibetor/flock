@@ -1,10 +1,20 @@
 # Changelog
 
+## [0.0.12](https://github.com/quodlibetor/flock/compare/v0.0.11...v0.0.12) - 2027-01-01
+
+### 🐛 Bug Fixes
+
+- **(backfill)** a read of /proc/locks that leaves out a holder no longer stops backfilling by Brandon W Maister in [68fa23f](https://github.com/quodlibetor/flock/commit/68fa23f030c27e8793ef4c198664ef8f96396a2d)
+
+### ⚡ Performance
+
+- **(status)** --status uses a quarter to a hundredth of the CPU by Brandon W Maister in [fa19e42](https://github.com/quodlibetor/flock/commit/fa19e42bf8e6f817da7415fd56282a1b920487ab)
+
 ## [0.0.11](https://github.com/quodlibetor/flock/compare/v0.0.10...v0.0.11) - 2027-01-01
 
 ### 🚀 Features
 
-- --event-log appends a JSON line as a lock is asked for, taken, refused and released by Brandon W Maister in [134513d](https://github.com/quodlibetor/flock/commit/134513d1263d99ae964d1cbc4cf9564cf65a1f08)
+- --event-log appends a JSON line as a lock is asked for, taken, refused and released by [@quodlibetor](https://github.com/quodlibetor) in [134513d](https://github.com/quodlibetor/flock/commit/134513d1263d99ae964d1cbc4cf9564cf65a1f08)
 
 ## [0.0.10](https://github.com/quodlibetor/flock/compare/v0.0.9...v0.0.10) - 2026-12-29
 
