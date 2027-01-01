@@ -22,6 +22,8 @@ eula = false
 [dependencies]
 anyhow = "1.0"
 clap = { version = "4.5", features = ["derive", "env", "wrap_help"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
 
 [dev-dependencies]
 assert_cmd = "2.0"
@@ -38,17 +40,10 @@ rstest = "0.26"
 libc = "0.2"
 
 # `--cpus`: sched_setaffinity(2) and cpu_set_t, which std does not expose.
-# `--status --json`: serde. `--status` reads /proc, so it is Linux-only.
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
-serde = { version = "1.0.230", features = ["derive"] }
-serde_json = "1.0.157"
 
 # The profile that 'dist' will build with
 [profile.dist]
 inherits = "release"
 lto = "thin"
-
-# `--status --json`'s tests parse its output.
-[target.'cfg(target_os = "linux")'.dev-dependencies]
-serde_json = "1.0.157"

@@ -382,6 +382,7 @@ it.
 | `-E`, `--conflict-exit-code <N>` | Exit code to use when `-n`/`-w` cannot acquire the lock (default `1`, matching util-linux). |
 | `-u`, `--unlock` | Descriptor mode only: release the lock held on `<fd>` (`flock -u <fd>`). |
 | `--label <TEXT>` | Record a human-readable label in the holder sidecar so a waiter can report who holds the lock (wrap mode). |
+| `--event-log <PATH>` | Append a JSON line per step of the acquisition (env `FLOCK_EVENT_LOG`; see below). |
 | `-v`, `--verbose` | Log lock waiting/acquisition to stderr. |
 | `--status` | Linux: report the token pool on `<lockfile>` instead of locking anything (see below). Takes no command. |
 | `--json` | With `--status`: print JSON instead of text. |
@@ -454,6 +455,34 @@ used under 2% of one CPU over the sample is flagged `IDLE`, and `--status`
 exits `3`, so a script waiting on the pool can name the stall instead of
 waiting on it. The process's age stands in for how long it has held its
 tokens, which `/proc` does not record. `--json` prints the same report as JSON.
+
+### Event log: `--event-log`
+
+```sh
+export FLOCK_EVENT_LOG=~/.local/state/flock/events.jsonl   # or --event-log PATH
+```
+
+`flock` appends one JSON line per step of every acquisition, to measure waits
+over time and across versions:
+
+| `event` | When | Its own fields |
+| --- | --- | --- |
+| `requested` | before the first attempt at the lock | |
+| `acquired` | the lock is held | `waited_ms`, `held` (tokens, rounded up by `--cores`) |
+| `refused` | `-n`/`-w` gave up | `waited_ms` |
+| `released` | wrap mode: the command ended and the lock was let go | `waited_ms`, `held_ms`, `held`, `exit_code` |
+
+Every line also has `v`, `ts_ms`, `flock_version`, `id` (shared by the lines of
+one acquisition), `pid`, `ppid`, `cwd`, `mode` (`wrap` or `fd`), `lockfile`,
+`label`, `shared`, `tokens` and `pool`.
+
+An acquisition may lack its last line: descriptor mode exits with the lock held
+and never sees the release, `flock -u` logs nothing, and a `flock` killed by a
+signal writes nothing more. `--status` says who holds the pool now.
+
+The log is advisory. Its directory must exist; a log that cannot be written is
+reported on stderr and changes neither the lock nor the exit code. `flock` never
+rotates it, but opens it anew for each line, so it can be renamed away.
 
 ### Installation
 

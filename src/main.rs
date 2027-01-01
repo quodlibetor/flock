@@ -39,6 +39,7 @@ use clap::Parser;
 
 mod backfill;
 mod cpus;
+mod events;
 mod holder;
 #[cfg(target_os = "linux")]
 mod locks;
@@ -168,6 +169,12 @@ struct Opts {
     /// report who holds the lock.
     #[arg(long, value_name = "TEXT")]
     label: Option<String>,
+
+    /// Append a JSON line to this file when the lock is asked for, taken,
+    /// refused and (wrap mode) released, with how long it was waited for and
+    /// held. A log that cannot be written never fails the run.
+    #[arg(long, value_name = "PATH", env = "FLOCK_EVENT_LOG")]
+    event_log: Option<PathBuf>,
 
     /// Drop a lock held on an inherited descriptor (descriptor mode only):
     /// `flock -u <fd>`.
@@ -372,6 +379,7 @@ fn run_wrap_mode(opts: &Opts) -> Result<i32> {
 /// Plain exclusive wrap mode — the original behaviour, unchanged.
 fn run_wrap_exclusive(opts: &Opts, lockfile: &Path, file: std::fs::File) -> Result<i32> {
     let started = Instant::now();
+    let asked = log_request(opts, events::Mode::Wrap, Some(lockfile), opts.shared);
     let desc = lockfile.display().to_string();
     let acquired = acquire(&file, opts, &desc, Some(lockfile)).context("acquiring lock")?;
     if !acquired {
@@ -382,6 +390,7 @@ fn run_wrap_exclusive(opts: &Opts, lockfile: &Path, file: std::fs::File) -> Resu
                 None => eprintln!("flock: failed to acquire lock"),
             }
         }
+        asked.refused();
         return Ok(opts.conflict_exit_code);
     }
     if opts.verbose {
@@ -394,11 +403,14 @@ fn run_wrap_exclusive(opts: &Opts, lockfile: &Path, file: std::fs::File) -> Resu
     // The lock is held as long as `file` is alive. The sidecar is purely
     // diagnostic and is dropped (removed) at the end of this scope, before the
     // lock's fd is closed. Neither is on the mutual-exclusion path.
-    let _holder = holder::write(lockfile, opts.label.as_deref(), opts.shared);
+    let holder = holder::write(lockfile, opts.label.as_deref(), opts.shared);
+    let holding = asked.acquired(None);
 
     let code = run_child(opts);
 
-    // `_holder` and `file` drop here — sidecar removed, then lock released.
+    drop(holder); // sidecar removed
+    drop(file); // then the lock released
+    holding.released(code);
     Ok(code)
 }
 
@@ -425,6 +437,7 @@ fn run_wrap_weighted(
     let started = Instant::now();
     let blocking = pool::Blocking::from_opts(opts.nonblock, opts.timeout);
     let slots = pool_slots(opts, pool)?;
+    let asked = log_request(opts, events::Mode::Wrap, Some(lockfile), tokens < pool);
     let held = pool::acquire(lockfile, file, tokens, &slots, blocking, opts.verbose)
         .context("acquiring weighted lock")?;
     let Some(held) = held else {
@@ -436,15 +449,12 @@ fn run_wrap_weighted(
                 None => eprintln!("flock: failed to acquire {tokens}/{pool} tokens"),
             }
         }
+        asked.refused();
         return Ok(opts.conflict_exit_code);
     };
+    let got = tokens_held(&held.slots, tokens);
+    let holding = asked.acquired(Some(got));
     if opts.verbose {
-        // A writer holds no slots; a `--cores` reader may hold more than it asked for.
-        let got = if held.slots.is_empty() {
-            tokens
-        } else {
-            held.slots.len()
-        };
         eprintln!(
             "flock: acquired {got}/{pool} tokens after {:.3}s",
             started.elapsed().as_secs_f64()
@@ -486,6 +496,7 @@ fn run_wrap_weighted(
     // scope end) keeps the intent obvious.
     drop(_holder); // sidecar removed
     drop(held); // then release every token fd (the kernel would too, on death)
+    holding.released(code);
     Ok(code)
 }
 
@@ -519,6 +530,37 @@ fn run_watched(
     _warn_after: Duration,
 ) -> i32 {
     run_child(opts)
+}
+
+/// Logs that the lock is asked for, when there is an `--event-log`.
+fn log_request(
+    opts: &Opts,
+    mode: events::Mode,
+    lockfile: Option<&Path>,
+    shared: bool,
+) -> events::Acquisition {
+    let request = events::Request {
+        mode,
+        // One lock has one name in the log, wherever it was asked for from.
+        lockfile: lockfile.map(|p| std::path::absolute(p).unwrap_or_else(|_| p.to_owned())),
+        label: opts.label.clone(),
+        shared,
+        tokens: opts.tokens,
+        pool: opts.pool,
+    };
+    events::Acquisition::request(opts.event_log.as_deref(), request)
+}
+
+/// The tokens a run holds: a writer holds no slots, and a `--cores` reader may
+/// hold more than it asked for.
+fn tokens_held(slots: &[usize], asked: usize) -> usize {
+    if slots.is_empty() { asked } else { slots.len() }
+}
+
+/// The file behind an inherited descriptor, where the system can tell.
+#[cfg(unix)]
+fn path_of_fd(fd: i32) -> Option<PathBuf> {
+    std::fs::read_link(format!("/proc/self/fd/{fd}")).ok()
 }
 
 /// The groups the pool's slots are taken in: a physical core's with `--cores`,
@@ -586,14 +628,22 @@ fn run_fd_mode(opts: &Opts) -> Result<i32> {
     }
 
     let desc = format!("fd {fd}");
+    let asked = log_request(
+        opts,
+        events::Mode::Fd,
+        path_of_fd(fd).as_deref(),
+        opts.shared,
+    );
     let acquired =
         acquire(&file, opts, &desc, None).with_context(|| format!("acquiring lock on fd {fd}"))?;
     if !acquired {
         if opts.verbose {
             eprintln!("flock: failed to acquire lock on fd {fd}");
         }
+        asked.refused();
         return Ok(opts.conflict_exit_code);
     }
+    asked.acquired(None);
     if opts.verbose {
         eprintln!("flock: acquired lock on fd {fd}");
     }
@@ -663,6 +713,7 @@ fn run_fd_weighted(opts: &Opts) -> Result<i32> {
     let started = Instant::now();
     let blocking = pool::Blocking::from_opts(opts.nonblock, opts.timeout);
     let slots = pool_slots(opts, pool)?;
+    let asked = log_request(opts, events::Mode::Fd, Some(lockfile), tokens < pool);
     let held = pool::acquire_fd(
         lockfile,
         lock_fd,
@@ -678,8 +729,11 @@ fn run_fd_weighted(opts: &Opts) -> Result<i32> {
         if opts.verbose {
             eprintln!("flock: failed to acquire {tokens}/{pool} tokens on inherited fds");
         }
+        asked.refused();
         return Ok(opts.conflict_exit_code);
     };
+    let got = tokens_held(&indices, tokens);
+    asked.acquired(Some(got));
 
     // Report the slot fds we locked so the caller knows which descriptors now
     // carry tokens (the un-listed slot fds it opened are still free and can be
@@ -695,12 +749,6 @@ fn run_fd_weighted(opts: &Opts) -> Result<i32> {
         }
     }
     if opts.verbose {
-        // A writer holds no slots; a `--cores` reader may hold more than it asked for.
-        let got = if indices.is_empty() {
-            tokens
-        } else {
-            indices.len()
-        };
         eprintln!(
             "flock: acquired {got}/{pool} tokens on inherited fds after {:.3}s",
             started.elapsed().as_secs_f64()
