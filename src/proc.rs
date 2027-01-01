@@ -9,6 +9,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
+use std::os::unix::fs::MetadataExt as _;
 use std::time::Duration;
 
 use crate::cpus;
@@ -57,11 +58,25 @@ pub fn pids() -> Vec<i32> {
         .collect()
 }
 
+/// Every process on the machine.
 pub fn read_procs() -> Procs {
-    pids()
-        .into_iter()
+    read_these(pids())
+}
+
+/// Those of `pids` that are still there.
+pub fn read_these(pids: impl IntoIterator<Item = i32>) -> Procs {
+    pids.into_iter()
         .filter_map(|pid| Some((pid, read_proc(pid)?)))
         .collect()
+}
+
+/// Whether this process sees every process of the machine, and so every lock in
+/// `/proc/locks`. In a container's pid namespace the kernel leaves out a lock
+/// whose taker it cannot name there, such as one that has exited.
+pub fn in_first_pid_namespace() -> bool {
+    /// `PROC_PID_INIT_INO`, fixed in the kernel's source.
+    const FIRST: u64 = 0xEFFF_FFFC;
+    fs::metadata("/proc/self/ns/pid").is_ok_and(|ns| ns.ino() == FIRST)
 }
 
 pub fn clock_ticks_per_sec() -> f64 {

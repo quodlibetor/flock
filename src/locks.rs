@@ -1,8 +1,11 @@
 //! `/proc/locks`: which process took each `flock(2)` lock, and who waits.
 
+use std::ffi::CString;
 use std::fs::Metadata;
 use std::io;
+use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::MetadataExt as _;
+use std::path::Path;
 
 /// A file as `/proc/locks` names it: device major, minor, and inode.
 pub type FileKey = (u32, u32, u64);
@@ -10,6 +13,33 @@ pub type FileKey = (u32, u32, u64);
 pub fn file_key(meta: &Metadata) -> FileKey {
     let dev = meta.dev();
     (libc::major(dev), libc::minor(dev), meta.ino())
+}
+
+/// The file that `/proc/<pid>/fd/<n>` stands for. None when the descriptor is gone.
+///
+/// Far cheaper than reading its fdinfo, which a look at every descriptor on the
+/// machine depends on. It asks for what the kernel has in memory: a descriptor on
+/// a network or FUSE mount that hangs must not hang `--status`.
+pub fn descriptor_key(fd: &Path) -> Option<FileKey> {
+    let path = CString::new(fd.as_os_str().as_bytes()).ok()?;
+    let mut buf = std::mem::MaybeUninit::<libc::statx>::uninit();
+    // SAFETY: `path` is NUL-terminated and `buf` has room for the one statx
+    // that the kernel writes.
+    let rc = unsafe {
+        libc::statx(
+            libc::AT_FDCWD,
+            path.as_ptr(),
+            libc::AT_STATX_DONT_SYNC | libc::AT_NO_AUTOMOUNT,
+            libc::STATX_INO,
+            buf.as_mut_ptr(),
+        )
+    };
+    if rc != 0 {
+        return None;
+    }
+    // SAFETY: statx succeeded, so it filled `buf`.
+    let found = unsafe { buf.assume_init() };
+    Some((found.stx_dev_major, found.stx_dev_minor, found.stx_ino))
 }
 
 /// One parsed `/proc/locks` (or fdinfo `lock:`) line.
@@ -112,6 +142,22 @@ mod tests {
         assert_eq!(waiter.file, (0, 0x2f, 58077819));
         let fdinfo = parse_line("lock:\t1: FLOCK  ADVISORY  READ 7 00:2f:5 0 EOF").unwrap();
         assert_eq!((fdinfo.pid, fdinfo.blocked), (7, false));
+    }
+
+    #[test]
+    fn a_descriptor_is_known_by_its_file_whatever_its_name() {
+        use assert_fs::prelude::*;
+        use std::os::fd::AsRawFd as _;
+
+        let dir = assert_fs::TempDir::new().unwrap();
+        let (named, other) = (dir.child("a"), dir.child("b"));
+        named.touch().unwrap();
+        std::fs::hard_link(named.path(), other.path()).unwrap();
+        let file = std::fs::File::open(other.path()).unwrap();
+        let fd = format!("/proc/self/fd/{}", file.as_raw_fd());
+        let key = file_key(&named.path().metadata().unwrap());
+        assert_eq!(descriptor_key(Path::new(&fd)), Some(key));
+        assert_eq!(descriptor_key(Path::new("/proc/self/fd/none")), None);
     }
 
     #[test]

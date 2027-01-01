@@ -41,8 +41,11 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
 
-use crate::locks::{FileKey, file_key, parse_line};
-use crate::proc::{Group, Proc, clock_ticks_per_sec, pids, read_procs, ticks_between};
+use crate::locks::{FileKey, LockLine, descriptor_key, file_key, parse_line, read_flocks};
+use crate::proc::{
+    Group, Proc, clock_ticks_per_sec, in_first_pid_namespace, pids, read_procs, read_these,
+    ticks_between,
+};
 use crate::{cpus, holder};
 
 /// Exit code of `--status` when at least one holder is flagged idle.
@@ -152,14 +155,24 @@ fn tokens_arg(args: &[String]) -> Option<usize> {
 }
 
 /// Every pool lock held, as (holding pid, file, write), from each process's fdinfo.
+///
+/// `/proc/locks` names only the process that took a lock, which has exited when
+/// the holder is in descriptor mode. So this looks through every process, but
+/// reads the fdinfo of descriptors on the pool's files alone.
 fn held_locks(files: &HashMap<FileKey, PoolFile>) -> Vec<(i32, PoolFile, bool)> {
     let mut held = Vec::new();
     for pid in pids() {
-        let Ok(fds) = fs::read_dir(format!("/proc/{pid}/fdinfo")) else {
+        let Ok(fds) = fs::read_dir(format!("/proc/{pid}/fd")) else {
             continue; // gone, or another user's
         };
         for fd in fds.flatten() {
-            let Ok(info) = fs::read_to_string(fd.path()) else {
+            if !descriptor_key(&fd.path()).is_some_and(|key| files.contains_key(&key)) {
+                continue;
+            }
+            let number = fd.file_name();
+            let Ok(info) =
+                fs::read_to_string(Path::new(&format!("/proc/{pid}/fdinfo")).join(number))
+            else {
                 continue;
             };
             for line in info.lines().filter(|l| l.starts_with("lock:")) {
@@ -278,16 +291,39 @@ pub fn run(lockfile: &Path, opts: &Options) -> Result<i32> {
         bail!("no lockfile at {}", lockfile.display());
     }
     let (files, pool) = pool_files(lockfile)?;
-    let held = held_locks(&files);
-    // After the scan, so every pid it found has a parent to group it by.
-    let before = read_procs();
+    let ours = |lock: &LockLine| files.contains_key(&lock.file);
+    let mut locks = read_flocks(|locks| locks.iter().any(ours)).context("reading /proc/locks")?;
+    locks.retain(ours);
+    // Nobody to look for in an idle pool.
+    let held = if locks.is_empty() && in_first_pid_namespace() {
+        Vec::new()
+    } else {
+        held_locks(&files)
+    };
+    // A read that left out a lock left out all who wait for it as well: their
+    // lines come with the holder's.
+    let listed = |locks: &[LockLine]| {
+        let seen: Vec<_> = locks.iter().filter_map(|l| files.get(&l.file)).collect();
+        held.iter().all(|(_, which, _)| seen.contains(&which))
+    };
+    if !listed(&locks) {
+        locks = read_flocks(listed).context("reading /proc/locks")?;
+        locks.retain(ours);
+    }
+    // Who is whose parent, among those in the report. After the scan, so every
+    // pid it found has a parent to group it by.
+    let waiting = locks.iter().filter(|lock| lock.blocked);
+    let named: BTreeSet<i32> = held
+        .iter()
+        .map(|&(pid, _, _)| pid)
+        .chain(waiting.map(|lock| lock.pid))
+        .collect();
+    let before = read_these(named);
     let parties = parties(&held, &before);
 
-    let locks = fs::read_to_string("/proc/locks").context("reading /proc/locks")?;
     let mut waiters: BTreeMap<i32, (PoolFile, bool)> = BTreeMap::new();
-    for lock in locks.lines().filter_map(parse_line) {
+    for lock in &locks {
         if lock.blocked
-            && lock.flock
             && let Some(&which) = files.get(&lock.file)
             // A holder that was let in ahead of the head of the queue, still
             // in line for the allocator it no longer needs (`pool::enter`).
@@ -322,7 +358,6 @@ pub fn run(lockfile: &Path, opts: &Options) -> Result<i32> {
     let sampled = !running.is_empty() && !opts.sample.is_zero();
     let ticks_per_sec = clock_ticks_per_sec();
     let cpu_shares: Vec<Option<f64>> = if sampled {
-        // Not `before`: finding the holders and waiters took time since.
         let first = read_procs();
         let started = Instant::now();
         let were: Vec<_> = groups.iter().map(|g| g.members(&first)).collect();
