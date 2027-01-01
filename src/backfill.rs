@@ -144,20 +144,22 @@ pub fn owners(files: &[&File]) -> Option<Owners> {
     use crate::locks;
     use std::collections::HashMap;
 
-    let text = std::fs::read_to_string("/proc/locks").ok()?;
-    let held: HashMap<locks::FileKey, i32> = text
-        .lines()
-        .filter_map(locks::parse_line)
-        .filter(|l| l.flock && !l.blocked)
-        .map(|l| (l.file, l.pid))
-        .collect();
-    files
+    let keys: Vec<locks::FileKey> = files
         .iter()
-        .map(|file| {
-            let key = locks::file_key(&file.metadata().ok()?);
-            Some(held.get(&key).copied())
-        })
-        .collect()
+        .map(|file| Some(locks::file_key(&file.metadata().ok()?)))
+        .collect::<Option<_>>()?;
+    let owners = |locks: &[locks::LockLine]| -> Owners {
+        let held: HashMap<locks::FileKey, i32> = locks
+            .iter()
+            .filter(|l| !l.blocked)
+            .map(|l| (l.file, l.pid))
+            .collect();
+        keys.iter().map(|key| held.get(key).copied()).collect()
+    };
+    // A head that took a held slot for nobody's would offer nothing, and not
+    // look again until something else is free.
+    let locks = locks::read_flocks(|locks| owners(locks).iter().all(Option::is_some)).ok()?;
+    Some(owners(&locks))
 }
 
 /// Without `/proc/locks` nobody's holding is known, so nothing is offered or taken.
