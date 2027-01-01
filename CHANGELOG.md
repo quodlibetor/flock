@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.0.11](https://github.com/quodlibetor/flock/compare/v0.0.10...v0.0.11) - 2027-01-01
+
+### 🚀 Features
+
+- --event-log appends a JSON line as a lock is asked for, taken, refused and released by Brandon W Maister in [134513d](https://github.com/quodlibetor/flock/commit/134513d1263d99ae964d1cbc4cf9564cf65a1f08)
+
 ## [0.0.10](https://github.com/quodlibetor/flock/compare/v0.0.9...v0.0.10) - 2026-12-29
 
 ### 🚀 Features
